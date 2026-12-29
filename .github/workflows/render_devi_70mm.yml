@@ -158,29 +158,47 @@ jobs:
           PY
           DATASET_ID="${KAGGLE_USER_LOWER}/devi-70mm-assets"
           if kaggle datasets status "$DATASET_ID" > dataset-status.txt 2>&1; then
+            echo "Existing dataset status endpoint is reachable; creating a new private dataset version."
             kaggle datasets version -p kaggle_assets -m "Update render run ${GITHUB_RUN_ID}" --dir-mode zip
           else
-            kaggle datasets create -p kaggle_assets --dir-mode zip
+            echo "Dataset status lookup failed; trying a version upload before attempting creation."
+            set +e
+            kaggle datasets version -p kaggle_assets -m "Update render run ${GITHUB_RUN_ID}" --dir-mode zip > dataset-version-attempt.txt 2>&1
+            VERSION_RC=$?
+            set -e
+            if [[ $VERSION_RC -eq 0 ]]; then
+              cat dataset-version-attempt.txt
+            elif grep -Eiq '404|not found|does not exist|unknown dataset' dataset-version-attempt.txt; then
+              echo "Dataset does not exist yet; creating it."
+              kaggle datasets create -p kaggle_assets --dir-mode zip
+            else
+              cat dataset-version-attempt.txt >&2
+              echo "Could not safely determine whether the private Kaggle dataset exists." >&2
+              exit "$VERSION_RC"
+            fi
           fi
           ready=0
+          last_status=''
           for attempt in $(seq 1 20); do
             set +e
             STATUS_OUTPUT="$(kaggle datasets status "$DATASET_ID" 2>&1)"
             STATUS_RC=$?
             set -e
-            printf '%s\n' "$STATUS_OUTPUT"
+            last_status="$STATUS_OUTPUT"
+            printf '[dataset status attempt %s/20, exit=%s] %s\\n' "$attempt" "$STATUS_RC" "$STATUS_OUTPUT"
             if [[ $STATUS_RC -eq 0 ]] && printf '%s' "$STATUS_OUTPUT" | grep -Eiq 'ready|complete'; then
               ready=1
               break
             fi
-            if printf '%s' "$STATUS_OUTPUT" | grep -Eiq 'error|failed|invalid'; then
-              echo 'Kaggle dataset status reports a terminal error.' >&2
+            if [[ $STATUS_RC -eq 0 ]] && printf '%s' "$STATUS_OUTPUT" | grep -Eiq '(^|[[:space:]:])(error|failed|invalid)([[:space:]:]|$)'; then
+              echo 'Kaggle dataset reports an explicit terminal error state.' >&2
               exit 1
             fi
+            echo "Dataset status is not ready yet; retrying after 15 seconds."
             sleep 15
           done
           if [[ $ready -ne 1 ]]; then
-            echo 'Dataset did not report ready/complete within 5 minutes.' >&2
+            printf 'Dataset did not report ready/complete within 5 minutes. Last response (exit %s):\\n%s\\n' "$STATUS_RC" "$last_status" >&2
             exit 1
           fi
           echo "dataset_id=$DATASET_ID" >> "$GITHUB_OUTPUT"
@@ -379,10 +397,13 @@ jobs:
           export STATE AUTH_OUTCOME DATASET_OUTCOME KERNEL_OUTCOME POLL_OUTCOME
           python - <<'PY'
           import json, os
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
           from pathlib import Path
           p = Path('telemetry-summary.json')
           data = json.loads(p.read_text(encoding='utf-8')) if p.exists() else {}
           stages = data.get('stage_times_seconds', {})
+          final_check_ist = datetime.now(ZoneInfo('Asia/Kolkata')).strftime('%Y-%m-%d %H:%M:%S %Z')
           def val(key):
               return stages.get(key, data.get(key, 'not reported'))
           state = os.environ.get('STATE', 'ERROR')
@@ -395,7 +416,7 @@ jobs:
               f"- MODE: {os.environ.get('MODE', 'unknown')}",
               f"- KAGGLE_KERNEL: {os.environ.get('KERNEL_ID') or 'not created'}",
               f"- GITHUB_ACTION_RUN: https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
-              f"- FINAL_CHECK_IST: {os.popen('TZ=Asia/Kolkata date \'+%Y-%m-%d %H:%M:%S %Z\'').read().strip()}",
+              f"- FINAL_CHECK_IST: {final_check_ist}",
               '',
               '## Stage timings (seconds)',
               f'- Setup: {val("setup")}',
