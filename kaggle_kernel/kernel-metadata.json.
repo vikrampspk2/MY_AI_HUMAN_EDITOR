@@ -1,5 +1,5 @@
 {
-  "id": "owner-placeholder/devi-70mm-4k-master",
+  "id": "Vikky06/devi-70mm-4k-master",
   "title": "devi-70mm-4k-master",
   "code_file": "devi_70mm_pipeline.py",
   "language": "python",
@@ -8,6 +8,6 @@
   "enable_gpu": true,
   "enable_internet": true,
   "dataset_sources": [
-    "owner-placeholder/devi-70mm-assets"
+    "Vikky06/devi-70mm-assets"
   ]
 }
