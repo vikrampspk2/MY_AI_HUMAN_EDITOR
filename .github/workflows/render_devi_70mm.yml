@@ -105,7 +105,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/devi70mm/smoke
-          /tmp/blender/blender -b -t 4 -P scripts/devi_70mm_pipeline.py --python-exit-code 1 -- \
+          DEVI_BLENDER_ENTRY=1 /tmp/blender/blender -b -t 4 -P scripts/devi_70mm_pipeline.py --python-exit-code 1 -- \
             --smoke-test --theatre-plate /tmp/devi70mm/theatre_storm.png \
             --beat-grid /tmp/devi70mm/beat_grid.json --font /tmp/devi70mm/Anton.ttf \
             --output-dir /tmp/devi70mm/smoke --mode preview_10pct --width 1280 --height 540
@@ -160,7 +160,6 @@ jobs:
       - name: Render contiguous frame range with Cycles CPU
         shell: bash
         env:
-          DEVI_BLENDER_ENTRY: '1'
           PART: ${{ matrix.part }}
         run: |
           set -euo pipefail
