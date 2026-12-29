@@ -1,1 +1,1 @@
-PREVIEW_GATE
+preview_10pct
