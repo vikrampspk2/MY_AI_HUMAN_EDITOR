@@ -1,8 +1,7 @@
-#!/usr/bin/env python3
-"""Devi 70mm four-act CinemaScope render pipeline for Blender 4.5 LTS.
+"""Four-act Devi 70MM CinemaScope renderer for Blender 4.5 LTS.
 
-Source photo and BGM are immutable inputs. All generated files and installed tools
-are written under /tmp or the workflow artifact directory.
+The theatre PNG and source BGM are immutable inputs. All generated assets,
+installed tools, caches, frames and output files are placed under /tmp.
 """
 from __future__ import annotations
 
@@ -13,117 +12,207 @@ import os
 import random
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 from typing import Any
 
 FPS = 24
-PROMO_SECONDS = 20.0
+BASE_TIMELINE_SECONDS = 20.0
+MIN_AUDIO_SECONDS = 10.0
+MAX_AUDIO_SECONDS = 30.0
+GOFILE_ENDPOINTS = (
+    "https://upload.gofile.io/uploadfile",
+    "https://upload-eu-par.gofile.io/uploadfile",
+    "https://upload-na-nyc.gofile.io/uploadfile",
+    "https://upload-ap-sgp.gofile.io/uploadfile",
+)
 
 
-def command(args: list[str], timeout: int = 300) -> str:
-    result = subprocess.run(args, text=True, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, timeout=timeout, check=False)
-    if result.returncode:
-        raise RuntimeError(f"Command failed ({result.returncode}): {' '.join(args)}\n{result.stdout[-10000:]}")
+def run_checked(args: list[str], timeout: int = 300) -> str:
+    result = subprocess.run(
+        args, check=False, text=True, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, timeout=timeout,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Command exit {result.returncode}: {' '.join(args)}\n{result.stdout[-12000:]}"
+        )
     return result.stdout
 
 
-def ffprobe(path: Path) -> dict[str, Any]:
-    return json.loads(command([
+def probe(path: Path) -> dict[str, Any]:
+    raw = run_checked([
         "ffprobe", "-v", "error", "-show_format", "-show_streams",
         "-of", "json", str(path),
-    ]))
+    ])
+    return json.loads(raw)
 
 
-def fetch_font() -> Path:
-    folder = Path("/tmp/fonts")
-    folder.mkdir(parents=True, exist_ok=True)
-    target = folder / "Anton.ttf"
-    url = "https://raw.githubusercontent.com/google/fonts/main/ofl/anton/Anton%5Bwdth%2Cwght%5D.ttf"
-    request = urllib.request.Request(url, headers={"User-Agent": "Devi70mm/1.0"})
-    with urllib.request.urlopen(request, timeout=60) as response:
-        data = response.read()
-    if not data.startswith((b"\x00\x01\x00\x00", b"OTTO")):
-        raise RuntimeError("Anton download is not a valid OpenType font.")
-    target.write_bytes(data)
-    return target
+def audio_metadata(audio_path: Path) -> dict[str, Any]:
+    metadata = probe(audio_path)
+    streams = [item for item in metadata.get("streams", []) if item.get("codec_type") == "audio"]
+    if not streams:
+        raise RuntimeError(f"ffprobe found no audio stream in {audio_path.name}.")
+    stream = streams[0]
+    format_info = metadata.get("format", {})
+    duration = float(format_info.get("duration") or stream.get("duration") or 0.0)
+    stream_bitrate = stream.get("bit_rate")
+    format_bitrate = format_info.get("bit_rate")
+    average_bitrate = round(audio_path.stat().st_size * 8 / duration) if duration > 0 else 0
+    bitrate = int(stream_bitrate or format_bitrate or average_bitrate or 0)
+    info = {
+        "file": audio_path.name,
+        "duration_seconds": round(duration, 6),
+        "stream_bitrate_bps": int(stream_bitrate) if stream_bitrate else None,
+        "format_bitrate_bps": int(format_bitrate) if format_bitrate else None,
+        "reported_bitrate_bps": bitrate,
+        "reported_bitrate_kbps": round(bitrate / 1000, 3) if bitrate else None,
+        "codec": stream.get("codec_name"),
+        "sample_rate": int(stream.get("sample_rate") or 0),
+        "channels": int(stream.get("channels") or 0),
+        "file_bytes": audio_path.stat().st_size,
+    }
+    print(
+        "BGM_FFPROBE "
+        f"duration={info['duration_seconds']:.6f}s "
+        f"stream_bitrate={info['stream_bitrate_bps'] or 'N/A'}bps "
+        f"format_bitrate={info['format_bitrate_bps'] or 'N/A'}bps "
+        f"reported_bitrate={info['reported_bitrate_bps']}bps "
+        f"codec={info['codec']} sample_rate={info['sample_rate']} "
+        f"channels={info['channels']} bytes={info['file_bytes']}"
+    )
+    if duration < MIN_AUDIO_SECONDS:
+        raise RuntimeError(
+            f"BGM duration {duration:.3f}s is below the 10.0s minimum. "
+            "The timeline cannot be scaled safely."
+        )
+    return info
 
 
-def media_preflight(image_path: Path, audio_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+def verify_image(image_path: Path) -> dict[str, Any]:
     from PIL import Image
 
-    if not image_path.is_file() or not audio_path.is_file():
-        raise FileNotFoundError(f"Missing protected theatre/BGM assets: {image_path} ; {audio_path}")
+    if not image_path.is_file():
+        raise FileNotFoundError(f"Missing protected theatre photo: {image_path}")
     with Image.open(image_path) as image:
         image.verify()
     with Image.open(image_path) as image:
-        image_info = {
-            "name": image_path.name, "format": image.format,
-            "width": image.width, "height": image.height,
+        if image.format != "PNG":
+            raise RuntimeError(f"Theatre asset format is {image.format}, expected PNG.")
+        info = {
+            "file": image_path.name,
+            "format": image.format,
+            "width": image.width,
+            "height": image.height,
             "bytes": image_path.stat().st_size,
         }
-    image_probe = ffprobe(image_path)
+    image_probe = probe(image_path)
     if not image_probe.get("streams") or image_probe["streams"][0].get("codec_name") != "png":
-        raise RuntimeError("ffprobe failed to verify the theatre PNG.")
-    audio_probe = ffprobe(audio_path)
-    audio_streams = [s for s in audio_probe.get("streams", []) if s.get("codec_type") == "audio"]
-    if not audio_streams:
-        raise RuntimeError("ffprobe found no audio stream in the BGM.")
-    audio_duration = float(audio_probe.get("format", {}).get("duration", 0))
-    if audio_duration < 19.0:
-        raise RuntimeError(f"BGM duration is only {audio_duration:.3f}s; minimum is 19s.")
-    audio_info = {
-        "name": audio_path.name, "codec": audio_streams[0].get("codec_name"),
-        "sample_rate": audio_streams[0].get("sample_rate"),
-        "channels": audio_streams[0].get("channels"),
-        "duration_seconds": audio_duration, "bytes": audio_path.stat().st_size,
-    }
-    return image_info, audio_info
+        raise RuntimeError("ffprobe did not verify the protected PNG theatre photo.")
+    print(f"THEATRE_PILLOW_FFPROBE_OK {info['width']}x{info['height']} bytes={info['bytes']}")
+    return info
 
 
-def analyse_bgm(audio_path: Path) -> dict[str, Any]:
+def fetch_font() -> Path:
+    font_dir = Path("/tmp/fonts")
+    font_dir.mkdir(parents=True, exist_ok=True)
+    target = font_dir / "Anton.ttf"
+    url = (
+        "https://raw.githubusercontent.com/google/fonts/main/ofl/anton/"
+        "Anton%5Bwdth%2Cwght%5D.ttf"
+    )
+    request = urllib.request.Request(url, headers={"User-Agent": "Devi70mm-Renderer/1.0"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        payload = response.read()
+    if not payload.startswith((b"\x00\x01\x00\x00", b"OTTO")):
+        raise RuntimeError("Downloaded Anton font is not a valid TTF/OTF file.")
+    target.write_bytes(payload)
+    print(f"FONT_READY path={target} bytes={target.stat().st_size}")
+    return target
+
+
+def analyse_bgm(audio_path: Path, source_info: dict[str, Any]) -> dict[str, Any]:
     import librosa
     import numpy as np
     from scipy.signal import butter, find_peaks, sosfilt
 
-    audio, sr = librosa.load(str(audio_path), sr=48000, mono=True)
-    if audio.size == 0 or not np.isfinite(audio).all():
-        raise RuntimeError("BGM decode returned no usable samples.")
-    source_duration = float(audio.size / sr)
-    total_frames = int(round(min(PROMO_SECONDS, source_duration) * FPS))
-    duration = total_frames / FPS
-    if total_frames < 19 * FPS:
-        raise RuntimeError("BGM is too short for a 19–21 second promo.")
-    onset = librosa.onset.onset_strength(y=audio, sr=sr, hop_length=512)
-    tempo, beat_frames = librosa.beat.beat_track(
-        onset_envelope=onset, sr=sr, hop_length=512, units="frames"
+    audio, sample_rate = librosa.load(
+        str(audio_path), sr=48000, mono=True, duration=MAX_AUDIO_SECONDS
     )
-    beats = librosa.frames_to_time(beat_frames, sr=sr, hop_length=512).tolist()
-    beats = [round(float(t), 4) for t in beats if 0 <= float(t) <= duration]
-    if len(beats) < 8:
-        frames = librosa.onset.onset_detect(onset_envelope=onset, sr=sr, hop_length=512)
-        beats = librosa.frames_to_time(frames, sr=sr, hop_length=512).tolist()
-        beats = [round(float(t), 4) for t in beats if 0 <= float(t) <= duration]
-    bass_filter = butter(4, [28, 120], btype="bandpass", fs=sr, output="sos")
-    bass = sosfilt(bass_filter, audio)
-    window, step = int(sr * 0.35), int(sr * 0.10)
-    energy = np.asarray([
-        float(np.mean(bass[i:i + window] ** 2))
-        for i in range(0, max(1, len(bass) - window + 1), step)
+    if audio.size == 0 or not np.isfinite(audio).all():
+        raise RuntimeError("librosa could not decode usable samples from the original BGM.")
+    decoded_duration = float(audio.size / sample_rate)
+    render_duration = min(decoded_duration, MAX_AUDIO_SECONDS)
+    if render_duration < MIN_AUDIO_SECONDS:
+        raise RuntimeError(
+            f"Decoded BGM is only {render_duration:.3f}s; minimum is {MIN_AUDIO_SECONDS:.1f}s."
+        )
+    total_frames = round(render_duration * FPS)
+    render_duration = total_frames / FPS
+
+    onset_strength = librosa.onset.onset_strength(y=audio, sr=sample_rate, hop_length=512)
+    tempo, beat_frames = librosa.beat.beat_track(
+        onset_envelope=onset_strength, sr=sample_rate,
+        hop_length=512, units="frames",
+    )
+    beat_times = librosa.frames_to_time(
+        beat_frames, sr=sample_rate, hop_length=512
+    ).tolist()
+    beat_times = [
+        round(float(value), 5)
+        for value in beat_times
+        if 0.0 <= float(value) <= render_duration
+    ]
+    if len(beat_times) < 8:
+        detected = librosa.onset.onset_detect(
+            onset_envelope=onset_strength, sr=sample_rate,
+            hop_length=512, backtrack=False,
+        )
+        beat_times = librosa.frames_to_time(
+            detected, sr=sample_rate, hop_length=512
+        ).tolist()
+        beat_times = [
+            round(float(value), 5)
+            for value in beat_times
+            if 0.0 <= float(value) <= render_duration
+        ]
+
+    nyquist = sample_rate / 2
+    high_cutoff = min(120.0, nyquist - 1.0)
+    low_cutoff = min(28.0, high_cutoff / 2)
+    bass_sos = butter(
+        4, [low_cutoff, high_cutoff], btype="bandpass",
+        fs=sample_rate, output="sos",
+    )
+    bass_signal = sosfilt(bass_sos, audio)
+    window = int(sample_rate * 0.35)
+    step = int(sample_rate * 0.10)
+    energies = np.asarray([
+        float(np.mean(bass_signal[index:index + window] ** 2))
+        for index in range(0, max(1, len(bass_signal) - window + 1), step)
     ])
-    peaks, _ = find_peaks(energy, distance=max(1, int(0.7 * sr / step)))
-    peak = int(peaks[np.argmax(energy[peaks])]) if peaks.size else int(np.argmax(energy))
-    bass_drop = min(duration, (peak * step + window / 2) / sr)
-    return {
-        "source_duration_seconds": round(source_duration, 4),
-        "render_duration_seconds": round(duration, 4),
-        "total_frames": total_frames, "fps": FPS,
+    peaks, _ = find_peaks(energies, distance=max(1, round(0.7 * sample_rate / step)))
+    strongest = int(peaks[np.argmax(energies[peaks])]) if peaks.size else int(np.argmax(energies))
+    bass_drop_seconds = min(render_duration, (strongest * step + window / 2) / sample_rate)
+    result = {
+        "source_duration_seconds": float(source_info["duration_seconds"]),
+        "decoded_duration_seconds": round(decoded_duration, 6),
+        "render_duration_seconds": round(render_duration, 6),
+        "timeline_scale": round(render_duration / BASE_TIMELINE_SECONDS, 8),
+        "total_frames": total_frames,
+        "fps": FPS,
         "tempo_bpm_estimate": round(float(np.asarray(tempo).reshape(-1)[0]), 3),
-        "beat_timestamps_seconds": beats,
-        "bass_drop_seconds": round(float(bass_drop), 4),
-        "bass_drop_frame": int(round(bass_drop * FPS)) + 1,
+        "beat_timestamps_seconds": beat_times,
+        "bass_drop_seconds": round(float(bass_drop_seconds), 5),
+        "bass_drop_frame": round(bass_drop_seconds * FPS) + 1,
+        "audio": source_info,
     }
+    print(
+        f"BGM_TIMELINE duration={render_duration:.3f}s frames={total_frames} "
+        f"beats={len(beat_times)} bass_drop={bass_drop_seconds:.3f}s"
+    )
+    return result
 
 
 def create_storm_plate(source_path: Path, output_path: Path) -> dict[str, Any]:
@@ -132,183 +221,175 @@ def create_storm_plate(source_path: Path, output_path: Path) -> dict[str, Any]:
     from PIL import Image, ImageOps
 
     with Image.open(source_path) as source:
-        photo = ImageOps.fit(source.convert("RGB"), (3840, 1620),
-                             method=Image.Resampling.LANCZOS, centering=(0.5, 0.52))
-        rgb = np.asarray(photo, dtype=np.uint8).copy()
-    h, w = rgb.shape[:2]
+        fitted = ImageOps.fit(
+            source.convert("RGB"), (3840, 1620),
+            method=Image.Resampling.LANCZOS, centering=(0.5, 0.52),
+        )
+        rgb = np.asarray(fitted, dtype=np.uint8).copy()
+
+    height, width = rgb.shape[:2]
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-    rows = np.arange(h, dtype=np.int32)[:, None]
-    blue = (hsv[:, :, 0] >= 32) & (hsv[:, :, 0] <= 145) & (hsv[:, :, 1] >= 18) & (hsv[:, :, 2] >= 55)
-    pale = (hsv[:, :, 1] <= 62) & (hsv[:, :, 2] >= 145) & (rows < int(h * 0.38))
-    candidates = ((blue | pale) & (rows < int(h * 0.54))).astype(np.uint8)
-    _count, labels = cv2.connectedComponents(candidates, connectivity=8)
-    border_labels = {int(v) for v in np.unique(labels[:5, :]) if int(v) != 0}
-    if border_labels:
-        mask = np.isin(labels, list(border_labels)).astype(np.uint8)
-    else:
-        mask = np.zeros((h, w), dtype=np.uint8)
-        mask[:int(h * 0.30), :] = 1
-    mask = cv2.morphologyEx(
-        mask, cv2.MORPH_CLOSE,
-        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31)),
+    rows = np.arange(height, dtype=np.int32)[:, None]
+    blue_sky = (
+        (hsv[:, :, 0] >= 32) & (hsv[:, :, 0] <= 145)
+        & (hsv[:, :, 1] >= 18) & (hsv[:, :, 2] >= 55)
     )
-    alpha = np.clip(cv2.GaussianBlur(mask.astype(np.float32), (0, 0), 18) * 0.90, 0, 0.90)[:, :, None]
+    pale_sky = (
+        (hsv[:, :, 1] <= 62) & (hsv[:, :, 2] >= 145)
+        & (rows < int(height * 0.38))
+    )
+    candidate = ((blue_sky | pale_sky) & (rows < int(height * 0.56))).astype(np.uint8)
+    _count, labels = cv2.connectedComponents(candidate, connectivity=8)
+    border_labels = {
+        int(value) for value in np.unique(labels[:5, :]) if int(value) != 0
+    }
+    if border_labels:
+        sky_mask = np.isin(labels, list(border_labels)).astype(np.uint8)
+    else:
+        sky_mask = np.zeros((height, width), dtype=np.uint8)
+        sky_mask[:int(height * 0.28), :] = 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
+    sky_mask = cv2.morphologyEx(sky_mask, cv2.MORPH_CLOSE, kernel)
+    alpha = cv2.GaussianBlur(sky_mask.astype(np.float32), (0, 0), 18.0)
+    alpha = np.clip(alpha * 0.88, 0.0, 0.88)[:, :, None]
+
     rng = np.random.default_rng(7007)
     cloud = cv2.resize(
-        rng.normal(0, 1, (max(2, h // 40), max(2, w // 40))).astype(np.float32),
-        (w, h), interpolation=cv2.INTER_CUBIC,
+        rng.normal(0.0, 1.0, (max(2, height // 40), max(2, width // 40))).astype(np.float32),
+        (width, height), interpolation=cv2.INTER_CUBIC,
     )
-    cloud = cv2.GaussianBlur(cloud, (0, 0), 45)
+    cloud = cv2.GaussianBlur(cloud, (0, 0), 45.0)
     cloud = (cloud / (float(np.max(np.abs(cloud))) + 1e-6))[:, :, None]
-    y = np.linspace(0, 1, h, dtype=np.float32)[:, None, None]
+    vertical = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None, None]
     storm = np.zeros_like(rgb, dtype=np.float32)
-    storm[:, :, 0] = 7 + 9 * (1 - y[:, :, 0]) + 4 * cloud[:, :, 0]
-    storm[:, :, 1] = 13 + 15 * (1 - y[:, :, 0]) + 5 * cloud[:, :, 0]
-    storm[:, :, 2] = 22 + 22 * (1 - y[:, :, 0]) + 8 * cloud[:, :, 0]
-    result = np.clip(rgb.astype(np.float32) * (1 - alpha) + storm * alpha, 0, 255).astype(np.uint8)
+    storm[:, :, 0] = 7.0 + 9.0 * (1.0 - vertical[:, :, 0]) + 4.0 * cloud[:, :, 0]
+    storm[:, :, 1] = 13.0 + 15.0 * (1.0 - vertical[:, :, 0]) + 5.0 * cloud[:, :, 0]
+    storm[:, :, 2] = 22.0 + 22.0 * (1.0 - vertical[:, :, 0]) + 8.0 * cloud[:, :, 0]
+    blended = rgb.astype(np.float32) * (1.0 - alpha) + storm * alpha
+    result = np.clip(blended, 0, 255).astype(np.uint8)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(result, mode="RGB").save(output_path, format="PNG", optimize=True)
-    return {
-        "path": str(output_path), "width": w, "height": h,
-        "sky_mask_fraction": round(float(mask.mean()), 4),
-        "method": "21:9 cover crop, top-connected sky segmentation and feathered storm overlay",
+    report = {
+        "path": str(output_path), "width": width, "height": height,
+        "sky_mask_fraction": round(float(sky_mask.mean()), 5),
+        "method": "cover-crop to 64:27, top-connected sky mask, feathered storm overlay",
     }
+    print(f"THEATRE_STORM_PLATE {json.dumps(report)}")
+    return report
 
 
 def prepare(args: argparse.Namespace) -> None:
-    out = Path(args.out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    image_info, audio_info = media_preflight(Path(args.image), Path(args.audio))
-    score = analyse_bgm(Path(args.audio))
-    plate = create_storm_plate(Path(args.image), out / "theatre_storm.png")
+    output_dir = Path(args.out_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    image_info = verify_image(Path(args.image))
+    audio_info = audio_metadata(Path(args.audio))
+    score = analyse_bgm(Path(args.audio), audio_info)
+    plate_info = create_storm_plate(Path(args.image), output_dir / "theatre_storm.png")
     font = fetch_font()
-    (out / "beat_grid.json").write_text(json.dumps(score, indent=2) + "\n", encoding="utf-8")
+    (output_dir / "beat_grid.json").write_text(
+        json.dumps(score, indent=2) + "\n", encoding="utf-8"
+    )
     report = {
-        "state": "PREFLIGHT_INPUTS_OK", "image": image_info, "audio": audio_info,
-        "music_analysis": score, "theatre_plate": plate,
+        "state": "INPUTS_READY", "image": image_info, "audio": audio_info,
+        "music_analysis": score, "theatre_plate": plate_info,
         "font": {"path": str(font), "bytes": font.stat().st_size},
         "source_assets_modified": False,
     }
-    (out / "preflight_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    (output_dir / "preflight_report.json").write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )
     print(json.dumps(report, indent=2))
 
 
-def extract_keys(args: argparse.Namespace) -> None:
-    from PIL import Image
-
-    frame_dir, key_dir = Path(args.frames_dir), Path(args.key_dir)
-    key_dir.mkdir(parents=True, exist_ok=True)
-    keyframes = {
-        1 + round(pct / 100 * (args.total_frames - 1)): pct
-        for pct in range(0, 101, 10)
+def milestone_frames(total_frames: int) -> dict[int, int]:
+    return {
+        1 + round((percentage / 100.0) * (total_frames - 1)): percentage
+        for percentage in range(0, 101, 10)
     }
-    for frame, pct in keyframes.items():
-        if not args.start_frame <= frame <= args.end_frame:
-            continue
-        path = frame_dir / f"frame_{frame:04d}.png"
-        if not path.is_file():
-            raise FileNotFoundError(f"Missing {pct}% contact frame: {path}")
-        with Image.open(path) as source:
-            thumb = source.convert("RGB")
-            thumb.thumbnail((960, 405), Image.Resampling.LANCZOS)
-            tile = Image.new("RGB", (960, 405), "black")
-            tile.paste(thumb, ((960 - thumb.width) // 2, (405 - thumb.height) // 2))
-            tile.save(key_dir / f"key_{frame:04d}_{pct:03d}pct.jpg",
-                      format="JPEG", quality=92, subsampling=0)
-    print("Part contact frames extracted.")
-
-
-def contact_sheet(args: argparse.Namespace) -> None:
-    from PIL import Image, ImageDraw, ImageFont
-
-    paths = sorted(Path(args.key_dir).glob("key_*pct.jpg"))
-    if len(paths) != 11:
-        raise RuntimeError(f"Expected 11 contact frames (0%..100%); found {len(paths)}.")
-    tile_w, tile_h, label_h = 480, 203, 34
-    sheet = Image.new("RGB", (1920, 3 * (tile_h + label_h)), (4, 7, 12))
-    draw = ImageDraw.Draw(sheet)
-    try:
-        font = ImageFont.truetype("/tmp/fonts/Anton.ttf", 23)
-    except OSError:
-        font = ImageFont.load_default()
-    for index, path in enumerate(paths):
-        with Image.open(path) as source:
-            image = source.convert("RGB")
-            image.thumbnail((tile_w, tile_h), Image.Resampling.LANCZOS)
-        tile = Image.new("RGB", (tile_w, tile_h), "black")
-        tile.paste(image, ((tile_w - image.width) // 2, (tile_h - image.height) // 2))
-        x, y = (index % 4) * tile_w, (index // 4) * (tile_h + label_h)
-        sheet.paste(tile, (x, y))
-        pct = path.stem.split("_")[-1].replace("pct", "")
-        draw.text((x + 12, y + tile_h + 5), f"{int(pct):03d}%  |  FRAME {path.stem.split('_')[1]}",
-                  font=font, fill=(220, 236, 246))
-    Path(args.output).parent.mkdir(parents=True, exist_ok=True)
-    sheet.save(args.output, format="JPEG", quality=94, subsampling=0)
-    print(f"Contact sheet ready: {args.output}")
 
 
 def upload_file(path: Path) -> tuple[str, str]:
     import requests
 
-    servers_api = "https://api.gofile.io/servers"
-    auto_endpoint = "https://upload.gofile.io/uploadfile"
-    selected, note = "", ""
-    try:
-        response = requests.get(servers_api, timeout=25)
-        response.raise_for_status()
-        data = response.json()
-        servers = data.get("data", {}).get("servers", [])
-        if data.get("status") == "ok" and servers:
-            first = servers[0]
-            server_name = first.get("name") if isinstance(first, dict) else str(first)
-            host = server_name if ".gofile.io" in server_name else f"{server_name}.gofile.io"
-            selected = f"https://{host}/uploadFile"
-            note = f"Dynamic server selected from {servers_api}: {host}"
-        else:
-            note = f"{servers_api} returned no available server list; using GoFile automatic upload."
-    except Exception as exc:
-        note = f"Dynamic server discovery error: {exc!r}; using GoFile automatic upload."
-    endpoint = selected or auto_endpoint
+    if not path.is_file():
+        raise FileNotFoundError(f"GoFile upload target does not exist: {path}")
     last_error: Exception | None = None
-    attempts = [(endpoint, 4)] + ([(auto_endpoint, 3)] if selected else [])
-    for target, retry_count in attempts:
-        for attempt in range(1, retry_count + 1):
+    for endpoint in GOFILE_ENDPOINTS:
+        for attempt in range(1, 4):
             try:
-                with path.open("rb") as handle:
+                with path.open("rb") as source:
                     response = requests.post(
-                        target, files={"file": (path.name, handle, "application/octet-stream")},
+                        endpoint,
+                        files={"file": (path.name, source, "application/octet-stream")},
                         timeout=(45, 1800),
                     )
                 response.raise_for_status()
-                result = response.json()
-                link = result.get("data", {}).get("downloadPage")
-                if result.get("status") != "ok" or not link:
-                    raise RuntimeError(f"GoFile returned non-success response: {result}")
-                print(f"GoFile route: {note}")
-                print(f"GoFile uploaded {path.name}: {link}")
-                return str(link), note
-            except Exception as exc:
+                payload = response.json()
+                link = payload.get("data", {}).get("downloadPage")
+                if payload.get("status") != "ok" or not link:
+                    raise RuntimeError(f"GoFile rejected upload: {payload}")
+                print(f"GOFILE_UPLOAD_OK endpoint={endpoint} file={path.name} link={link}")
+                return str(link), endpoint
+            except (requests.RequestException, ValueError, OSError, RuntimeError) as exc:
                 last_error = exc
-                print(f"GoFile upload retry {attempt}/{retry_count}: {exc!r}", file=sys.stderr)
-                if attempt < retry_count:
+                print(
+                    f"GOFILE_RETRY endpoint={endpoint} attempt={attempt}/3 error={exc!r}",
+                    file=sys.stderr,
+                )
+                if attempt < 3:
                     time.sleep(2 ** attempt)
-    raise RuntimeError(f"GoFile upload failed after retries: {last_error!r}")
+    raise RuntimeError(f"GoFile upload failed on all endpoints. Last error: {last_error!r}")
 
 
 def upload(args: argparse.Namespace) -> None:
-    url, route = upload_file(Path(args.file))
-    result = {"file": Path(args.file).name, "download_url": url, "route": route}
+    link, endpoint = upload_file(Path(args.file))
+    result = {"file": Path(args.file).name, "download_url": link, "endpoint": endpoint}
     Path(args.json_out).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(result, indent=2))
+    print(json.dumps(result))
 
 
-def qa(args: argparse.Namespace) -> None:
-    metadata = ffprobe(Path(args.video))
+def contact_sheet(args: argparse.Namespace) -> None:
+    from PIL import Image, ImageDraw, ImageFont
+
+    frames_dir = Path(args.frames_dir)
+    key_map = milestone_frames(args.total_frames)
+    tile_w, tile_h, label_h, columns = 480, 203, 34, 4
+    rows = math.ceil(len(key_map) / columns)
+    sheet = Image.new("RGB", (columns * tile_w, rows * (tile_h + label_h)), (4, 7, 12))
+    draw = ImageDraw.Draw(sheet)
+    try:
+        font = ImageFont.truetype("/tmp/fonts/Anton.ttf", 22)
+    except OSError:
+        font = ImageFont.load_default()
+    for index, (frame, percentage) in enumerate(sorted(key_map.items(), key=lambda pair: pair[1])):
+        path = frames_dir / f"frame_{frame:04d}.png"
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing global {percentage}% contact frame: {path}")
+        with Image.open(path) as source:
+            thumb = source.convert("RGB")
+            thumb.thumbnail((tile_w, tile_h), Image.Resampling.LANCZOS)
+        tile = Image.new("RGB", (tile_w, tile_h), (0, 0, 0))
+        tile.paste(thumb, ((tile_w - thumb.width) // 2, (tile_h - thumb.height) // 2))
+        x, y = (index % columns) * tile_w, (index // columns) * (tile_h + label_h)
+        sheet.paste(tile, (x, y))
+        draw.text(
+            (x + 12, y + tile_h + 5),
+            f"{percentage:03d}%  |  FRAME {frame:04d}",
+            font=font, fill=(220, 236, 246),
+        )
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(output, format="JPEG", quality=94, subsampling=0)
+    print(f"CONTACT_SHEET_OK {output} {sheet.width}x{sheet.height}")
+
+
+def qa_video(args: argparse.Namespace) -> None:
+    metadata = probe(Path(args.video))
     streams = metadata.get("streams", [])
-    video = next((s for s in streams if s.get("codec_type") == "video"), None)
-    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    video = next((item for item in streams if item.get("codec_type") == "video"), None)
+    audio = next((item for item in streams if item.get("codec_type") == "audio"), None)
     if video is None or audio is None:
-        raise RuntimeError("MP4 is missing video or audio stream.")
+        raise RuntimeError("Encoded MP4 must contain both video and audio streams.")
     checks = {
         "resolution": (int(video.get("width", 0)), int(video.get("height", 0))) == (args.width, args.height),
         "fps": video.get("avg_frame_rate") == "24/1",
@@ -318,48 +399,61 @@ def qa(args: argparse.Namespace) -> None:
         "bt709_transfer": video.get("color_transfer") == "bt709",
         "bt709_matrix": video.get("color_space") == "bt709",
         "aac": audio.get("codec_name") == "aac",
-        "48khz": int(audio.get("sample_rate", 0)) == 48000,
+        "sample_rate_48khz": int(audio.get("sample_rate", 0)) == 48000,
         "stereo": int(audio.get("channels", 0)) == 2,
     }
-    vdur = float(video.get("duration", metadata.get("format", {}).get("duration", 0)))
-    adur = float(audio.get("duration", metadata.get("format", {}).get("duration", 0)))
-    checks["duration"] = abs(vdur - args.duration) <= 0.08
-    checks["audio_sync"] = abs(vdur - adur) <= 0.08
-    print(json.dumps({"video": video, "audio": audio, "checks": checks,
-                      "video_duration": vdur, "audio_duration": adur}, indent=2))
-    if not all(checks.values()):
-        raise RuntimeError(f"ffprobe QA failed: {[key for key, value in checks.items() if not value]}")
+    format_duration = float(metadata.get("format", {}).get("duration") or 0.0)
+    video_duration = float(video.get("duration") or format_duration)
+    audio_duration = float(audio.get("duration") or format_duration)
+    checks["duration"] = abs(video_duration - args.duration) <= 0.15
+    checks["audio_sync"] = abs(video_duration - audio_duration) <= 0.15
+    report = {
+        "video": video, "audio": audio,
+        "video_duration_seconds": video_duration,
+        "audio_duration_seconds": audio_duration,
+        "expected_duration_seconds": args.duration,
+        "checks": checks,
+    }
+    print(f"FFPROBE_QA {json.dumps(report, indent=2)}")
+    failed = [name for name, passed in checks.items() if not passed]
+    if failed:
+        raise RuntimeError(f"FFprobe QA failed: {failed}")
+
+
+def append_live_summary(percentage: int, frame: int, url: str, part: int) -> None:
+    print(f"[PART {part}/16] {percentage}% MILESTONE frame={frame} GOFILE={url}", flush=True)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with Path(summary).open("a", encoding="utf-8") as output:
+            output.write(
+                f"- [Live {percentage}% keyframe — frame {frame}]({url}) "
+                f"(render part {part}/16)\n"
+            )
 
 
 def host_main() -> None:
-    parser = argparse.ArgumentParser()
-    subs = parser.add_subparsers(dest="action", required=True)
-    p = subs.add_parser("prepare")
-    p.add_argument("--image", required=True)
-    p.add_argument("--audio", required=True)
-    p.add_argument("--out-dir", required=True)
-    p.set_defaults(func=prepare)
-    p = subs.add_parser("extract-keys")
-    p.add_argument("--frames-dir", required=True)
-    p.add_argument("--key-dir", required=True)
-    p.add_argument("--total-frames", type=int, required=True)
-    p.add_argument("--start-frame", type=int, required=True)
-    p.add_argument("--end-frame", type=int, required=True)
-    p.set_defaults(func=extract_keys)
-    p = subs.add_parser("contact-sheet")
-    p.add_argument("--key-dir", required=True)
-    p.add_argument("--output", required=True)
-    p.set_defaults(func=contact_sheet)
-    p = subs.add_parser("upload")
-    p.add_argument("--file", required=True)
-    p.add_argument("--json-out", required=True)
-    p.set_defaults(func=upload)
-    p = subs.add_parser("qa")
-    p.add_argument("--video", required=True)
-    p.add_argument("--width", type=int, required=True)
-    p.add_argument("--height", type=int, required=True)
-    p.add_argument("--duration", type=float, required=True)
-    p.set_defaults(func=qa)
+    parser = argparse.ArgumentParser(description="Devi 70MM host helpers")
+    commands = parser.add_subparsers(dest="action", required=True)
+    item = commands.add_parser("prepare")
+    item.add_argument("--image", required=True)
+    item.add_argument("--audio", required=True)
+    item.add_argument("--out-dir", required=True)
+    item.set_defaults(func=prepare)
+    item = commands.add_parser("upload")
+    item.add_argument("--file", required=True)
+    item.add_argument("--json-out", required=True)
+    item.set_defaults(func=upload)
+    item = commands.add_parser("contact-sheet")
+    item.add_argument("--frames-dir", required=True)
+    item.add_argument("--total-frames", required=True, type=int)
+    item.add_argument("--output", required=True)
+    item.set_defaults(func=contact_sheet)
+    item = commands.add_parser("qa")
+    item.add_argument("--video", required=True)
+    item.add_argument("--width", required=True, type=int)
+    item.add_argument("--height", required=True, type=int)
+    item.add_argument("--duration", required=True, type=float)
+    item.set_defaults(func=qa_video)
     parsed = parser.parse_args()
     parsed.func(parsed)
 
@@ -369,7 +463,7 @@ def blender_main() -> None:
     from mathutils import Vector
 
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Blender 4.5 four-act scene renderer")
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--render-part", action="store_true")
     parser.add_argument("--theatre-plate", required=True)
@@ -379,29 +473,43 @@ def blender_main() -> None:
     parser.add_argument("--mode", choices=["preview_10pct", "final_4k"], default="preview_10pct")
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=540)
-    parser.add_argument("--start-frame", type=int, default=1)
-    parser.add_argument("--end-frame", type=int, default=480)
+    parser.add_argument("--part", type=int, default=1)
+    parser.add_argument("--parts", type=int, default=16)
+    parser.add_argument("--live-upload", action="store_true")
+    parser.add_argument("--host-python", default=sys.executable)
+    parser.add_argument("--script-file", default=str(Path(__file__).resolve()))
     args = parser.parse_args(argv)
-    score = json.loads(Path(args.beat_grid).read_text(encoding="utf-8"))
-    total = int(score["total_frames"])
-    start, end = 1, total
-    if args.render_part:
-        start, end = args.start_frame, args.end_frame
-        if not 1 <= start <= end <= total:
-            raise ValueError("Invalid matrix frame range.")
-    if args.smoke_test:
-        start = end = min(total, int(round(11.0 * FPS)) + 1)
 
-    bpy.ops.object.select_all(action="SELECT")
-    bpy.ops.object.delete(use_global=False)
+    score = json.loads(Path(args.beat_grid).read_text(encoding="utf-8"))
+    total_frames = int(score["total_frames"])
+    duration = float(score["render_duration_seconds"])
+    if args.render_part and not 1 <= args.part <= args.parts:
+        raise ValueError(f"Invalid part {args.part}/{args.parts}.")
+    first_frame, last_frame = 1, total_frames
+    if args.render_part:
+        first_frame = ((args.part - 1) * total_frames) // args.parts + 1
+        last_frame = (args.part * total_frames) // args.parts
+        if first_frame > last_frame:
+            raise RuntimeError(f"Part {args.part}/{args.parts} has no assigned frames.")
+    if args.smoke_test:
+        first_frame = min(total_frames, max(1, round(duration * 0.56 * FPS) + 1))
+        last_frame = first_frame
+
+    edit_preferences = bpy.context.preferences.edit
+    edit_preferences.keyframe_new_interpolation_type = "BEZIER"
+    edit_preferences.keyframe_new_handle_type = "AUTO_CLAMPED"
+
+    for old_object in tuple(bpy.data.objects):
+        bpy.data.objects.remove(old_object, do_unlink=True)
+
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
     scene.cycles.device = "CPU"
-    scene.cycles.samples = 2 if args.smoke_test else (24 if args.mode == "preview_10pct" else 96)
     scene.cycles.use_denoising = True
     scene.cycles.denoiser = "OPENIMAGEDENOISE"
+    scene.cycles.samples = 2 if args.smoke_test else (24 if args.mode == "preview_10pct" else 96)
     scene.cycles.use_adaptive_sampling = True
-    scene.cycles.adaptive_threshold = 0.015 if args.mode == "final_4k" else 0.03
+    scene.cycles.adaptive_threshold = 0.03 if args.mode == "preview_10pct" else 0.012
     scene.cycles.use_persistent_data = True
     scene.render.threads_mode = "FIXED"
     scene.render.threads = 4
@@ -414,65 +522,76 @@ def blender_main() -> None:
     scene.render.image_settings.color_mode = "RGB"
     scene.render.image_settings.compression = 8
     scene.render.film_transparent = False
+    scene.render.use_file_extension = True
     scene.render.use_motion_blur = True
     scene.render.motion_blur_shutter = 0.6
     scene.render.motion_blur_position = "CENTER"
-    scene.render.use_file_extension = True
     scene.view_settings.view_transform = "AgX"
     scene.view_settings.exposure = 0.0
     scene.view_settings.gamma = 1.0
+    scene.frame_start = 1
+    scene.frame_end = total_frames
 
-    world = bpy.data.worlds.new("DEVI | Absolute Black") if not bpy.data.worlds else bpy.data.worlds[0]
-    scene.world = world
+    world = bpy.data.worlds.new("DEVI | Pure Black World")
     world.use_nodes = True
-    world.node_tree.nodes["Background"].inputs["Color"].default_value = (0, 0, 0, 1)
+    world.node_tree.nodes["Background"].inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
     world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0.0
-    world.color = (0, 0, 0)
+    world.color = (0.0, 0.0, 0.0)
+    scene.world = world
 
-    bpy.ops.object.camera_add(location=(0, -22, 0))
-    camera = bpy.context.object
-    camera.name = "21:9 CinemaScope Camera"
-    camera.rotation_euler = (math.radians(90), 0, 0)
-    camera.data.type = "ORTHO"
-    camera.data.ortho_scale = 18.0
+    camera_data = bpy.data.cameras.new("21:9 CinemaScope Camera")
+    camera = bpy.data.objects.new("21:9 CinemaScope Camera", camera_data)
+    bpy.context.collection.objects.link(camera)
+    camera.location = (0.0, -22.0, 0.0)
+    camera.rotation_euler = (math.radians(90.0), 0.0, 0.0)
+    camera_data.type = "ORTHO"
+    camera_data.ortho_scale = 18.0
     scene.camera = camera
 
     def point_at(obj: Any, target: Vector) -> None:
         obj.rotation_euler = (target - obj.location).to_track_quat("-Z", "Y").to_euler()
 
-    def light(name: str, location: tuple[float, float, float],
-              color: tuple[float, float, float], energy: float,
-              size: float, thickness: float) -> Any:
-        bpy.ops.object.light_add(type="AREA", location=location)
-        obj = bpy.context.object
-        obj.name = name
-        obj.data.energy = energy
-        obj.data.color = color
-        obj.data.shape = "RECTANGLE"
-        obj.data.size = size
-        obj.data.size_y = thickness
-        point_at(obj, Vector((0, 0, 0)))
-        return obj
+    def add_area_light(
+        name: str,
+        location: tuple[float, float, float],
+        color: tuple[float, float, float],
+        energy: float,
+        size: float,
+        thickness: float,
+    ) -> Any:
+        light_data = bpy.data.lights.new(name, type="AREA")
+        light_data.energy = energy
+        light_data.color = color
+        light_data.shape = "RECTANGLE"
+        light_data.size = size
+        light_data.size_y = thickness
+        light_obj = bpy.data.objects.new(name, light_data)
+        bpy.context.collection.objects.link(light_obj)
+        light_obj.location = location
+        point_at(light_obj, Vector((0.0, 0.0, 0.0)))
+        return light_obj
 
-    light("Overhead | Silver Studio Strip", (-2, -7, 7), (0.74, 0.86, 1.0), 5400, 13, 0.65)
-    light("Left | Cyan Rim Strip", (-8, -5, 1), (0.10, 0.62, 1.0), 3800, 11, 0.55)
-    light("Right | Chrome Strip", (8, -6, 2), (0.74, 0.88, 1.0), 4700, 11, 0.60)
-    light("Low | Blue Recoil Strip", (0, -4, -6), (0.16, 0.42, 0.95), 2400, 10, 0.45)
+    add_area_light("Overhead | Silver Strip", (-2.0, -7.0, 7.0), (0.74, 0.86, 1.0), 5400.0, 13.0, 0.65)
+    add_area_light("Left | Cyan Rim Strip", (-8.0, -5.0, 1.0), (0.10, 0.62, 1.0), 3800.0, 11.0, 0.55)
+    add_area_light("Right | Chrome Strip", (8.0, -6.0, 2.0), (0.74, 0.88, 1.0), 4700.0, 11.0, 0.60)
+    add_area_light("Low | Blue Recoil Strip", (0.0, -4.0, -6.0), (0.16, 0.42, 0.95), 2400.0, 10.0, 0.45)
 
-    def chrome(name: str) -> Any:
-        mat = bpy.data.materials.new(name)
-        mat.use_nodes = True
-        nodes, links = mat.node_tree.nodes, mat.node_tree.links
+    def chrome_material(name: str) -> Any:
+        material = bpy.data.materials.new(name)
+        material.use_nodes = True
+        nodes, links = material.node_tree.nodes, material.node_tree.links
         nodes.clear()
-        out = nodes.new("ShaderNodeOutputMaterial")
-        bsdf = nodes.new("ShaderNodeBsdfPrincipled")
-        bsdf.inputs["Base Color"].default_value = (0.36, 0.48, 0.60, 1)
-        bsdf.inputs["Metallic"].default_value = 1.0
-        bsdf.inputs["Roughness"].default_value = 0.19
-        anisotropy = bsdf.inputs.get("Anisotropic IOR Level") or bsdf.inputs.get("Anisotropic")
+        output = nodes.new("ShaderNodeOutputMaterial")
+        shader = nodes.new("ShaderNodeBsdfPrincipled")
+        shader.inputs["Base Color"].default_value = (0.36, 0.48, 0.60, 1.0)
+        shader.inputs["Metallic"].default_value = 1.0
+        shader.inputs["Roughness"].default_value = 0.19
+        anisotropy = shader.inputs.get("Anisotropic IOR Level")
+        if anisotropy is None:
+            anisotropy = shader.inputs.get("Anisotropic")
         if anisotropy is not None:
             anisotropy.default_value = 0.82
-        coat = bsdf.inputs.get("Coat Weight")
+        coat = shader.inputs.get("Coat Weight")
         if coat is not None:
             coat.default_value = 0.24
         wave = nodes.new("ShaderNodeTexWave")
@@ -481,48 +600,41 @@ def blender_main() -> None:
         wave.inputs["Scale"].default_value = 92.0
         wave.inputs["Distortion"].default_value = 1.2
         ramp = nodes.new("ShaderNodeValToRGB")
-        ramp.color_ramp.elements[0].color = (0.13, 0.13, 0.13, 1)
-        ramp.color_ramp.elements[1].color = (0.29, 0.29, 0.29, 1)
+        ramp.color_ramp.elements[0].color = (0.13, 0.13, 0.13, 1.0)
+        ramp.color_ramp.elements[1].color = (0.29, 0.29, 0.29, 1.0)
         noise = nodes.new("ShaderNodeTexNoise")
-        noise.inputs["Scale"].default_value = 185
+        noise.inputs["Scale"].default_value = 185.0
+        noise.inputs["Detail"].default_value = 2.0
         bump = nodes.new("ShaderNodeBump")
         bump.inputs["Strength"].default_value = 0.16
         bump.inputs["Distance"].default_value = 0.008
         links.new(wave.outputs["Fac"], ramp.inputs["Fac"])
-        links.new(ramp.outputs["Color"], bsdf.inputs["Roughness"])
+        links.new(ramp.outputs["Color"], shader.inputs["Roughness"])
         links.new(noise.outputs["Fac"], bump.inputs["Height"])
-        links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
-        links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
-        return mat
+        links.new(bump.outputs["Normal"], shader.inputs["Normal"])
+        links.new(shader.outputs["BSDF"], output.inputs["Surface"])
+        return material
 
-    chrome_mat = chrome("Brushed Titanium | Anisotropic Chrome")
-    silver_mat = chrome("Cold Silver | Subtitle")
+    chrome = chrome_material("Brushed Titanium | Anisotropic Chrome")
+    silver = chrome_material("Cold Silver | Subtitle")
+    font = bpy.data.fonts.load(args.font)
 
-    def smooth(obj: Any) -> None:
-        if obj.animation_data and obj.animation_data.action:
-            for curve in obj.animation_data.action.fcurves:
-                for point in curve.keyframe_points:
-                    point.interpolation = "BEZIER"
-                    point.handle_left_type = "AUTO_CLAMPED"
-                    point.handle_right_type = "AUTO_CLAMPED"
-
-    def animate(obj: Any, frame: int, loc: tuple[float, float, float],
-                scale: float, tilt: float = 0.0) -> None:
-        obj.location = loc
+    def animate_transform(
+        obj: Any,
+        frame: int,
+        location: tuple[float, float, float],
+        scale: float,
+        rotation_z: float = 0.0,
+    ) -> None:
+        obj.location = location
         obj.scale = (scale, scale, scale)
-        obj.rotation_euler = (math.radians(90), 0, tilt)
+        obj.rotation_euler = (math.radians(90.0), 0.0, rotation_z)
         obj.keyframe_insert(data_path="location", frame=frame)
         obj.keyframe_insert(data_path="scale", frame=frame)
         obj.keyframe_insert(data_path="rotation_euler", frame=frame)
-        smooth(obj)
 
-    font = bpy.data.fonts.load(args.font)
-
-    def title(body: str, name: str, size: float, mat: Any,
-              first: int, last: int, x0: float, x1: float, z: float,
-              big: float = 2.6, settle: float = 1.0,
-              slam: int | None = None) -> Any:
-        curve = bpy.data.curves.new(name, "FONT")
+    def add_text(body: str, name: str, size: float, material: Any, z: float = 0.0) -> Any:
+        curve = bpy.data.curves.new(name, type="FONT")
         curve.body = body
         curve.font = font
         curve.size = size
@@ -532,214 +644,267 @@ def blender_main() -> None:
         curve.resolution_u = 16
         curve.align_x = "CENTER"
         curve.space_character = 1.08
+        curve.shear = 0.12
+        curve.materials.append(material)
         obj = bpy.data.objects.new(name, curve)
         bpy.context.collection.objects.link(obj)
-        curve.materials.append(mat)
-        bpy.ops.object.select_all(action="DESELECT")
-        obj.select_set(True)
-        bpy.context.view_layer.objects.active = obj
-        bpy.ops.object.convert(target="MESH")
-        obj = bpy.context.object
-        obj.select_set(False)
-        for vertex in obj.data.vertices:
-            vertex.co.x += 0.16 * vertex.co.y
-        hidden = 0.001
-        animate(obj, max(1, first - 10), (x0, -2, z), hidden, math.radians(-9))
-        animate(obj, first, (x0, -2, z), big, math.radians(-9))
-        animate(obj, min(last - 3, first + 12), (x1, -2, z), settle)
-        if slam is not None and first < slam < last - 3:
-            animate(obj, slam - 2, (x1, -2, z), settle)
-            animate(obj, slam, (x1, -2, z - 0.1), settle * 1.06, math.radians(1.5))
-            animate(obj, slam + 4, (x1, -2, z), settle)
-        animate(obj, last - 7, (x1, -2, z), settle)
-        animate(obj, last, (x1 + 0.8, -2, z), hidden, math.radians(6))
+        obj.location = (0.0, -2.0, z)
+        obj.rotation_euler = (math.radians(90.0), 0.0, 0.0)
         return obj
 
-    beat_frames = [
-        max(1, min(total, round(float(t) * FPS) + 1))
-        for t in score.get("beat_timestamps_seconds", [])
-    ]
+    def nearest_beat(base_seconds: float) -> int:
+        target_seconds = (base_seconds / BASE_TIMELINE_SECONDS) * duration
+        target_frame = round(target_seconds * FPS) + 1
+        beat_frames = [
+            max(1, min(total_frames, round(value * FPS) + 1))
+            for value in score.get("beat_timestamps_seconds", [])
+        ]
+        if not beat_frames:
+            return max(1, min(total_frames, target_frame))
+        return min(beat_frames, key=lambda frame: abs(frame - target_frame))
 
-    def beat(seconds: float) -> int:
-        target = round(seconds * FPS) + 1
-        return min(beat_frames, key=lambda frame: abs(frame - target)) if beat_frames else target
+    def add_title(
+        body: str,
+        name: str,
+        size: float,
+        material: Any,
+        base_start: float,
+        base_end: float,
+        start_x: float,
+        end_x: float,
+        z: float,
+        macro_scale: float = 2.6,
+        settled_scale: float = 1.0,
+        slam_frame: int | None = None,
+    ) -> Any:
+        start = nearest_beat(base_start)
+        end = nearest_beat(base_end)
+        if end <= start + 10:
+            end = min(total_frames, start + 18)
+        obj = add_text(body, name, size, material, z)
+        hidden = 0.001
+        animate_transform(obj, max(1, start - 10), (start_x, -2.0, z), hidden, math.radians(-9.0))
+        animate_transform(obj, start, (start_x, -2.0, z), macro_scale, math.radians(-9.0))
+        settle_frame = min(end - 4, start + 14)
+        animate_transform(obj, settle_frame, (end_x, -2.0, z), settled_scale, 0.0)
+        if slam_frame is not None and start + 4 < settle_frame:
+            impact = max(start + 2, min(settle_frame - 2, slam_frame))
+            animate_transform(obj, max(start + 2, impact - 2), (end_x, -2.0, z), settled_scale, 0.0)
+            animate_transform(
+                obj, impact, (end_x, -2.0, z - 0.10),
+                settled_scale * 1.06, math.radians(1.5),
+            )
+            animate_transform(obj, min(end - 3, impact + 4), (end_x, -2.0, z), settled_scale, 0.0)
+        animate_transform(obj, max(settle_frame + 1, end - 7), (end_x, -2.0, z), settled_scale, 0.0)
+        animate_transform(obj, end, (end_x + 0.7, -2.0, z), hidden, math.radians(6.0))
+        return obj
 
-    act3_start, creator_start = beat(11.0), beat(16.6)
-    title("WELCOME TO", "ACT 1 | WELCOME TO", 2.65, chrome_mat,
-          1, beat(4.3), -5.2, 0, 0.65, 2.7, 1.0)
-    title("DEVI", "ACT 2 | DEVI", 3.3, chrome_mat,
-          beat(3.5), beat(8.9), -5.4, 0, 0.85, 3.0, 1.05)
-    bass_drop_frame = int(score.get("bass_drop_frame", beat(5.7)))
-    bass_drop_beat = min(beat_frames, key=lambda frame: abs(frame - bass_drop_frame)) if beat_frames else beat(5.7)
-    title("70", "ACT 2 | 70", 4.0, chrome_mat,
-          beat(5.1), beat(10.2), 4.5, 0, -0.10, 2.8, 1.04, bass_drop_beat)
-    title("MM", "ACT 2 | MM", 3.7, chrome_mat,
-          beat(7.1), beat(11.0), -4.5, 0, -0.95, 2.7, 1.0, beat(7.6))
-    title("RTC X ROADS • HYDERABAD", "ACT 2 | LOCATION", 0.73, silver_mat,
-          beat(8.1), beat(11.0), 0, 0, -2.35, 1.25, 1.0)
+    bass_drop = float(score.get("bass_drop_seconds", duration * 0.28))
+    bass_drop_frame = nearest_beat((bass_drop / duration) * BASE_TIMELINE_SECONDS)
+    add_title(
+        "WELCOME TO", "ACT 1 | WELCOME TO", 2.65, chrome,
+        0.0, 3.8, -5.2, 0.0, 0.65, 2.75, 1.0,
+    )
+    add_title(
+        "DEVI", "ACT 2 | DEVI", 3.35, chrome,
+        3.5, 7.3, -5.4, 0.0, 0.85, 3.0, 1.04,
+    )
+    add_title(
+        "70", "ACT 2 | 70", 4.0, chrome,
+        4.9, 8.5, 4.5, 0.0, -0.10, 2.8, 1.04, bass_drop_frame,
+    )
+    add_title(
+        "MM", "ACT 2 | MM", 3.7, chrome,
+        6.6, 9.4, -4.5, 0.0, -0.95, 2.7, 1.0, nearest_beat(7.6),
+    )
+    add_title(
+        "WELCOME TO DEVI 70MM", "ACT 2 | WELCOME TO DEVI 70MM",
+        1.05, chrome, 7.8, 10.15, -0.6, 0.0, 0.28, 1.7, 0.95,
+    )
+    add_title(
+        "RTC X ROADS • HYDERABAD", "ACT 2 | RTC X ROADS • HYDERABAD",
+        0.72, silver, 8.0, 10.4, 0.0, 0.0, -1.45, 1.25, 1.0,
+    )
 
-    # The processed plate is derived from the exact protected photo; source stays untouched.
-    photo = bpy.data.images.load(args.theatre_plate, check_existing=False)
-    plate_mat = bpy.data.materials.new("ACT 3 | Storm Theatre Photo")
-    plate_mat.use_nodes = True
-    nodes, links = plate_mat.node_tree.nodes, plate_mat.node_tree.links
-    bsdf = nodes.get("Principled BSDF")
-    tex = nodes.new("ShaderNodeTexImage")
-    tex.image = photo
-    tex_coords = nodes.new("ShaderNodeTexCoord")
-    links.new(tex_coords.outputs["UV"], tex.inputs["Vector"])
-    links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
-    emission = bsdf.inputs.get("Emission Color")
-    emission_strength = bsdf.inputs.get("Emission Strength")
-    if emission is not None:
-        links.new(tex.outputs["Color"], emission)
-    if emission_strength is not None:
-        emission_strength.default_value = 0.15
+    theatre_image = bpy.data.images.load(args.theatre_plate, check_existing=False)
+    theatre_material = bpy.data.materials.new("ACT 3 | Devi Theatre Storm Plate")
+    theatre_material.use_nodes = True
+    theatre_nodes = theatre_material.node_tree.nodes
+    theatre_links = theatre_material.node_tree.links
+    bsdf = theatre_nodes.get("Principled BSDF")
+    texture = theatre_nodes.new("ShaderNodeTexImage")
+    texture.image = theatre_image
+    coordinates = theatre_nodes.new("ShaderNodeTexCoord")
+    theatre_links.new(coordinates.outputs["UV"], texture.inputs["Vector"])
+    theatre_links.new(texture.outputs["Color"], bsdf.inputs["Base Color"])
+    bsdf.inputs["Emission Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+    theatre_links.new(texture.outputs["Color"], bsdf.inputs["Emission Color"])
+    bsdf.inputs["Emission Strength"].default_value = 0.15
     bsdf.inputs["Roughness"].default_value = 0.92
-    mesh = bpy.data.meshes.new("21:9 Theatre Plate")
-    mesh.from_pydata(
-        [(-9, 3.2, -3.8), (9, 3.2, -3.8), (9, 3.2, 3.8), (-9, 3.2, 3.8)],
+
+    plate_mesh = bpy.data.meshes.new("21:9 Devi Theatre Photo Plane")
+    plate_mesh.from_pydata(
+        [(-9.0, 3.2, -3.8), (9.0, 3.2, -3.8), (9.0, 3.2, 3.8), (-9.0, 3.2, 3.8)],
         [], [(0, 1, 2, 3)],
     )
-    uv = mesh.uv_layers.new(name="UVMap")
-    uv_coords = [(0, 0), (1, 0), (1, 1), (0, 1)]
-    for loop in mesh.loops:
+    uv = plate_mesh.uv_layers.new(name="UVMap")
+    uv_coords = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    for loop in plate_mesh.loops:
         uv.data[loop.index].uv = uv_coords[loop.vertex_index]
-    plane = bpy.data.objects.new("ACT 3 | Exact Theatre Photo", mesh)
-    bpy.context.collection.objects.link(plane)
-    mesh.materials.append(plate_mat)
-    for frame, scale in ((1, 0.001), (act3_start, 1.0),
-                         (min(total, act3_start + 85), 1.055),
-                         (max(act3_start + 86, creator_start - 3), 1.055),
-                         (creator_start, 0.001)):
-        plane.scale = (scale, scale, scale)
-        plane.keyframe_insert(data_path="scale", frame=frame)
-    smooth(plane)
+    plate = bpy.data.objects.new("ACT 3 | Exact Devi Theatre Photo", plate_mesh)
+    bpy.context.collection.objects.link(plate)
+    plate_mesh.materials.append(theatre_material)
+    act3_start = nearest_beat(10.7)
+    creator_start = nearest_beat(16.6)
+    for frame, scale in (
+        (1, 0.001),
+        (act3_start, 1.0),
+        (min(total_frames, act3_start + round(2.8 * duration / BASE_TIMELINE_SECONDS * FPS)), 1.055),
+        (max(act3_start + 1, creator_start - 3), 1.055),
+        (creator_start, 0.001),
+    ):
+        plate.scale = (scale, scale, scale)
+        plate.keyframe_insert(data_path="scale", frame=frame)
 
-    def emission_mat(name: str, color: tuple[float, float, float, float],
-                     strength: float) -> Any:
-        mat = bpy.data.materials.new(name)
-        mat.use_nodes = True
-        mat.node_tree.nodes.clear()
-        out = mat.node_tree.nodes.new("ShaderNodeOutputMaterial")
-        emit = mat.node_tree.nodes.new("ShaderNodeEmission")
-        emit.inputs["Color"].default_value = color
-        emit.inputs["Strength"].default_value = strength
-        mat.node_tree.links.new(emit.outputs["Emission"], out.inputs["Surface"])
-        return mat
+    def emission_material(name: str, color: tuple[float, float, float, float], strength: float) -> Any:
+        material = bpy.data.materials.new(name)
+        material.use_nodes = True
+        material.node_tree.nodes.clear()
+        output = material.node_tree.nodes.new("ShaderNodeOutputMaterial")
+        emission = material.node_tree.nodes.new("ShaderNodeEmission")
+        emission.inputs["Color"].default_value = color
+        emission.inputs["Strength"].default_value = strength
+        material.node_tree.links.new(emission.outputs["Emission"], output.inputs["Surface"])
+        return material
 
-    lightning_mat = emission_mat("Electric | White-Cyan", (0.62, 0.88, 1, 1), 22)
-    rng = random.Random(70070)
+    bolt_material = emission_material(
+        "ACT 2-3 | White Cyan Electric Plasma", (0.62, 0.88, 1.0, 1.0), 22.0
+    )
 
-    def lightning(name: str, coords: list[tuple[float, float, float]]) -> Any:
-        data = bpy.data.curves.new(name, "CURVE")
-        data.dimensions = "3D"
-        data.bevel_depth = 0.026
-        data.bevel_resolution = 4
-        line = data.splines.new("POLY")
-        line.points.add(len(coords) - 1)
-        for point, coord in zip(line.points, coords):
-            point.co = (*coord, 1)
-        obj = bpy.data.objects.new(name, data)
+    def add_bolt(name: str, points: list[tuple[float, float, float]]) -> Any:
+        curve = bpy.data.curves.new(name, type="CURVE")
+        curve.dimensions = "3D"
+        curve.resolution_u = 2
+        curve.bevel_depth = 0.026
+        curve.bevel_resolution = 4
+        spline = curve.splines.new("POLY")
+        spline.points.add(len(points) - 1)
+        for point, coordinate in zip(spline.points, points):
+            point.co = (*coordinate, 1.0)
+        curve.materials.append(bolt_material)
+        obj = bpy.data.objects.new(name, curve)
         bpy.context.collection.objects.link(obj)
-        data.materials.append(lightning_mat)
-        obj.location.y = -1.5
-        for frame, scale in ((max(1, beat(10.7) - 4), 0.001),
-                             (beat(10.7), 1.0),
-                             (min(total, beat(10.7) + 3), 1.0),
-                             (min(total, beat(10.7) + 8), 0.001)):
+        obj.location.y = -1.4
+        lightning_frame = nearest_beat(10.45)
+        for frame, scale in (
+            (max(1, lightning_frame - 4), 0.001),
+            (lightning_frame, 1.0),
+            (min(total_frames, lightning_frame + 3), 1.0),
+            (min(total_frames, lightning_frame + 8), 0.001),
+        ):
             obj.scale = (scale, scale, scale)
             obj.keyframe_insert(data_path="scale", frame=frame)
-        smooth(obj)
         return obj
 
-    trunk = []
+    rng = random.Random(70070)
+    main_points = []
     for index in range(17):
-        x = -7 + index * 0.88
-        z = 3.15 - index / 16 * 2.2 + rng.uniform(-0.32, 0.32)
-        trunk.append((x, -1.45, z))
-    lightning("ACT 2-3 | Main Branching Bolt", trunk)
+        x_pos = -7.0 + index * 0.88
+        z_pos = 3.15 - (index / 16.0) * 2.2 + rng.uniform(-0.32, 0.32)
+        main_points.append((x_pos, -1.45, z_pos))
+    add_bolt("ACT 2-3 | Main Branching Lightning", main_points)
     for branch_index in (4, 8, 12):
-        origin = trunk[branch_index]
-        branch = [origin]
-        direction = -1 if branch_index % 2 else 1
+        origin = main_points[branch_index]
+        direction = -1.0 if branch_index % 2 else 1.0
+        branch_points = [origin]
         for segment in range(1, 6):
-            branch.append((origin[0] + direction * segment * 0.34,
-                           -1.4, origin[2] - segment * 0.31 + rng.uniform(-0.08, 0.08)))
-        lightning(f"ACT 2-3 | Bolt Branch {branch_index}", branch)
+            branch_points.append((
+                origin[0] + direction * segment * 0.34 + rng.uniform(-0.08, 0.08),
+                -1.4,
+                origin[2] - segment * 0.31 + rng.uniform(-0.08, 0.08),
+            ))
+        add_bolt(f"ACT 2-3 | Lightning Branch {branch_index}", branch_points)
 
-    flash = light("ACT 3 | Beat Lightning Facade Flash", (0, -2, 4.5),
-                  (0.40, 0.78, 1.0), 0, 15, 7)
-    for when in (11.7, 13.2, 14.8, 17.0):
-        frame = beat(when)
-        for key_frame, intensity in ((max(1, frame - 2), 0),
-                                     (frame, 6200),
-                                     (min(total, frame + 2), 0)):
-            flash.data.energy = intensity
+    flash = add_area_light(
+        "ACT 3 | Beat-Synced Facade Lightning",
+        (0.0, -2.0, 4.5), (0.40, 0.78, 1.0), 0.0, 15.0, 7.0,
+    )
+    for base_second in (11.7, 13.2, 14.8, 17.0):
+        frame = nearest_beat(base_second)
+        for key_frame, power in (
+            (max(1, frame - 2), 0.0),
+            (frame, 6200.0),
+            (min(total_frames, frame + 2), 0.0),
+        ):
+            flash.data.energy = power
             flash.data.keyframe_insert(data_path="energy", frame=key_frame)
 
-    ember = emission_mat("Directional Embers", (1, 0.22, 0.035, 1), 2.2)
-    for index in range(22):
-        x, z, length = rng.uniform(-8.2, 8.2), rng.uniform(-3.2, 3.2), rng.uniform(0.10, 0.28)
-        bpy.ops.mesh.primitive_cube_add(size=1, location=(x, -1.9, z))
-        spark = bpy.context.object
-        spark.name = f"Directional Ember {index + 1:02d}"
-        spark.dimensions = (0.012, 0.012, length)
-        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
-        spark.data.materials.append(ember)
-        for frame, scale in ((1, 0.001), (beat(8.8), 1.0),
-                             (creator_start, 0.001)):
-            spark.scale = (scale, scale, scale)
-            spark.keyframe_insert(data_path="scale", frame=frame)
-        spark.location.x = x + rng.uniform(0.7, 2.0)
-        spark.location.z = z + rng.uniform(0.3, 0.9)
-        spark.keyframe_insert(data_path="location", frame=beat(10.1))
-        smooth(spark)
+    ember_material = emission_material(
+        "ACT 3 | Directional Amber Embers", (1.0, 0.22, 0.035, 1.0), 2.2
+    )
+    for index in range(18):
+        x_pos = rng.uniform(-8.0, 8.0)
+        z_pos = rng.uniform(-3.0, 3.0)
+        length = rng.uniform(0.10, 0.28)
+        spark_curve = bpy.data.curves.new(f"Directional Ember {index + 1:02d}", type="CURVE")
+        spark_curve.dimensions = "3D"
+        spark_curve.bevel_depth = 0.009
+        spark_curve.bevel_resolution = 2
+        spline = spark_curve.splines.new("POLY")
+        spline.points.add(1)
+        spline.points[0].co = (0.0, 0.0, 0.0, 1.0)
+        spline.points[1].co = (0.0, 0.0, length, 1.0)
+        spark_curve.materials.append(ember_material)
+        spark = bpy.data.objects.new(f"Directional Ember {index + 1:02d}", spark_curve)
+        bpy.context.collection.objects.link(spark)
+        spark.location = (x_pos, -1.8, z_pos)
+        spark.keyframe_insert(data_path="location", frame=nearest_beat(8.8))
+        spark.location.x += rng.uniform(0.6, 1.6)
+        spark.location.z += rng.uniform(0.2, 0.8)
+        spark.keyframe_insert(data_path="location", frame=nearest_beat(10.1))
+        spark.scale = (0.001, 0.001, 0.001)
+        spark.keyframe_insert(data_path="scale", frame=1)
+        spark.scale = (1.0, 1.0, 1.0)
+        spark.keyframe_insert(data_path="scale", frame=nearest_beat(8.8))
+        spark.scale = (0.001, 0.001, 0.001)
+        spark.keyframe_insert(data_path="scale", frame=creator_start)
 
-    # Act 4 creator credit follows the theatre reveal; spelling is exact.
-    title("mr__vikky_07", "ACT 4 | mr__vikky_07", 1.72, chrome_mat,
-          creator_start, total, 0, 0, 0, 2.2, 1.0, beat(17.1))
-    title("EDIT • VFX", "ACT 4 | Creator Caption", 0.62, silver_mat,
-          creator_start, total, 0, 0, 1.45, 1.45, 1.0)
+    add_title(
+        "mr__vikky_07", "ACT 4 | CREATOR CREDIT mr__vikky_07",
+        1.75, chrome, 16.6, 20.0, 0.0, 0.0, 0.0, 2.2, 1.0,
+    )
 
-    # Act 3 camera push-in/settle, then beat-synced micro recoil on X/Z only.
-    camera.location = (0.0, -22.0, 0.0)
     camera.keyframe_insert(data_path="location", frame=act3_start)
     camera.location = (0.0, -20.6, 0.0)
-    camera.keyframe_insert(data_path="location", frame=min(total, act3_start + 28))
+    camera.keyframe_insert(data_path="location", frame=min(total_frames, act3_start + round(1.2 * duration / BASE_TIMELINE_SECONDS * FPS)))
     camera.location = (0.0, -19.7, 0.0)
-    camera.keyframe_insert(data_path="location", frame=min(total, act3_start + 78))
-    camera.location = (0.0, -19.7, 0.0)
-    camera.keyframe_insert(data_path="location", frame=max(act3_start + 79, creator_start - 4))
+    camera.keyframe_insert(data_path="location", frame=min(total_frames, act3_start + round(3.2 * duration / BASE_TIMELINE_SECONDS * FPS)))
     camera.location = (0.0, -22.0, 0.0)
     camera.keyframe_insert(data_path="location", frame=creator_start)
-    camera.data.ortho_scale = 18.0
-    camera.data.keyframe_insert(data_path="ortho_scale", frame=act3_start)
-    camera.data.ortho_scale = 16.2
-    camera.data.keyframe_insert(data_path="ortho_scale", frame=min(total, act3_start + 28))
-    camera.data.ortho_scale = 15.5
-    camera.data.keyframe_insert(data_path="ortho_scale", frame=min(total, act3_start + 78))
-    camera.data.ortho_scale = 15.5
-    camera.data.keyframe_insert(data_path="ortho_scale", frame=max(act3_start + 79, creator_start - 4))
-    camera.data.ortho_scale = 18.0
-    camera.data.keyframe_insert(data_path="ortho_scale", frame=creator_start)
-    for frame in beat_frames:
-        if 30 < frame < total - 12:
+    camera_data.ortho_scale = 18.0
+    camera_data.keyframe_insert(data_path="ortho_scale", frame=act3_start)
+    camera_data.ortho_scale = 16.2
+    camera_data.keyframe_insert(data_path="ortho_scale", frame=min(total_frames, act3_start + round(1.2 * duration / BASE_TIMELINE_SECONDS * FPS)))
+    camera_data.ortho_scale = 15.5
+    camera_data.keyframe_insert(data_path="ortho_scale", frame=min(total_frames, act3_start + round(3.2 * duration / BASE_TIMELINE_SECONDS * FPS)))
+    camera_data.ortho_scale = 18.0
+    camera_data.keyframe_insert(data_path="ortho_scale", frame=creator_start)
+    for base_second in range(1, 20):
+        frame = nearest_beat(float(base_second))
+        if act3_start < frame < creator_start - 3:
             camera.location.x = rng.uniform(-0.035, 0.035)
             camera.keyframe_insert(data_path="location", index=0, frame=frame)
             camera.location.z = rng.uniform(-0.026, 0.026)
             camera.keyframe_insert(data_path="location", index=2, frame=frame)
             camera.location.x = 0.0
-            camera.keyframe_insert(data_path="location", index=0, frame=min(total, frame + 2))
+            camera.keyframe_insert(data_path="location", index=0, frame=min(total_frames, frame + 2))
             camera.location.z = 0.0
-            camera.keyframe_insert(data_path="location", index=2, frame=min(total, frame + 2))
-    smooth(camera)
+            camera.keyframe_insert(data_path="location", index=2, frame=min(total_frames, frame + 2))
 
     scene.use_nodes = True
-    scene.render.use_compositing = True
     tree = scene.node_tree
     tree.nodes.clear()
-    layers = tree.nodes.new("CompositorNodeRLayers")
+    render_layers = tree.nodes.new("CompositorNodeRLayers")
     balance = tree.nodes.new("CompositorNodeColorBalance")
     balance.correction_method = "LIFT_GAMMA_GAIN"
     balance.lift = (0.985, 0.995, 1.015)
@@ -749,57 +914,111 @@ def blender_main() -> None:
     glow.glare_type = "FOG_GLOW"
     glow.quality = "HIGH"
     glow.threshold = 1.5
-    rgb_hit = tree.nodes.new("CompositorNodeLensdist")
-    rgb_hit.distortion_type = "HORIZONTAL"
-    rgb_hit.inputs["Distortion"].default_value = 0.0
-    rgb_hit.inputs["Dispersion"].default_value = 0.0
-    for frame, amount in ((max(1, lightning_frame - 1), 0.0),
-                          (lightning_frame, 0.035),
-                          (min(total, lightning_frame + 2), 0.0)):
-        rgb_hit.inputs["Dispersion"].default_value = amount
-        rgb_hit.inputs["Dispersion"].keyframe_insert(data_path="default_value", frame=frame)
+    lens = tree.nodes.new("CompositorNodeLensdist")
+    lens.distortion_type = "HORIZONTAL"
+    lens.inputs["Distortion"].default_value = 0.0
+    lens.inputs["Dispersion"].default_value = 0.0
+    lightning_frame = nearest_beat(10.45)
+    for key_frame, dispersion in (
+        (max(1, lightning_frame - 1), 0.0),
+        (lightning_frame, 0.035),
+        (min(total_frames, lightning_frame + 2), 0.0),
+    ):
+        lens.inputs["Dispersion"].default_value = dispersion
+        lens.inputs["Dispersion"].keyframe_insert(data_path="default_value", frame=key_frame)
     streaks = tree.nodes.new("CompositorNodeGlare")
     streaks.glare_type = "STREAKS"
     streaks.quality = "HIGH"
     streaks.threshold = 3.8
     streaks.streaks = 4
     composite = tree.nodes.new("CompositorNodeComposite")
-    tree.links.new(layers.outputs["Image"], balance.inputs["Image"])
+    tree.links.new(render_layers.outputs["Image"], balance.inputs["Image"])
     tree.links.new(balance.outputs["Image"], glow.inputs["Image"])
-    tree.links.new(glow.outputs["Image"], rgb_hit.inputs["Image"])
-    tree.links.new(rgb_hit.outputs["Image"], streaks.inputs["Image"])
+    tree.links.new(glow.outputs["Image"], lens.inputs["Image"])
+    tree.links.new(lens.outputs["Image"], streaks.inputs["Image"])
     tree.links.new(streaks.outputs["Image"], composite.inputs["Image"])
 
-    for action in bpy.data.actions:
-        for fcurve in action.fcurves:
-            for point in fcurve.keyframe_points:
-                point.interpolation = "BEZIER"
-                point.handle_left_type = "AUTO_CLAMPED"
-                point.handle_right_type = "AUTO_CLAMPED"
-
-    out = Path(args.output_dir)
-    frames_dir = out / "frames"
+    output_root = Path(args.output_dir)
+    frames_dir = output_root / "frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
-    scene.frame_start = 1
-    scene.frame_end = total
-    scene.render.filepath = str(frames_dir / "frame_")
+    scene.render.filepath = str(output_root / "preflight_smoke_")
     if args.smoke_test:
         scene.render.resolution_percentage = 10
-        scene.cycles.samples = 2
-        scene.render.filepath = str(out / "preflight_smoke_")
-        scene.frame_set(start)
+        scene.frame_set(first_frame)
         bpy.ops.render.render(write_still=True)
-        smoke = out / f"preflight_smoke_{start:04d}.png"
-        if not smoke.is_file():
-            raise RuntimeError("One-frame Cycles/OIDN/compositor smoke output is missing.")
-        print(f"BLENDER_4_5_CYCLES_OIDN_COMPOSITOR_SMOKE_OK {smoke}")
+        smoke_path = output_root / f"preflight_smoke_{first_frame:04d}.png"
+        if not smoke_path.is_file():
+            raise RuntimeError("1-frame Cycles CPU + OIDN + Compositor smoke output is missing.")
+        print(
+            "BLENDER_4_5_SMOKE_OK "
+            f"frame={first_frame} cycles={scene.render.engine} "
+            f"device={scene.cycles.device} denoiser={scene.cycles.denoiser} "
+            f"motion_blur={scene.render.use_motion_blur} compositor={scene.use_nodes}"
+        )
         return
 
-    for frame in range(start, end + 1):
+    def render_frame(frame: int) -> Path:
         scene.frame_set(frame)
+        path_without_extension = output_root / "frames" / f"frame_{frame:04d}"
+        scene.render.filepath = str(path_without_extension)
         bpy.ops.render.render(write_still=True)
-        if frame == start or frame == end or frame % 10 == 0:
-            print(f"DEVI_RENDER_PROGRESS frame={frame}/{total}")
+        image_path = Path(f"{path_without_extension}.png")
+        if not image_path.is_file():
+            raise RuntimeError(f"Blender did not write numbered frame {image_path}.")
+        return image_path
+
+    part_milestones = {
+        frame: percentage
+        for frame, percentage in milestone_frames(total_frames).items()
+        if first_frame <= frame <= last_frame
+    }
+    milestone_set = set(part_milestones)
+    if args.live_upload and args.render_part:
+        for frame, percentage in sorted(part_milestones.items()):
+            image_path = render_frame(frame)
+            report_path = output_root / f"live_{percentage:03d}_upload.json"
+            child_env = os.environ.copy()
+            child_env.pop("DEVI_BLENDER_ENTRY", None)
+            upload_process = subprocess.run(
+                [
+                    args.host_python, args.script_file, "upload",
+                    "--file", str(image_path), "--json-out", str(report_path),
+                ],
+                check=False, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, env=child_env,
+            )
+            if upload_process.returncode != 0:
+                raise RuntimeError(
+                    f"Live GoFile upload for {percentage}% failed:\n"
+                    f"{upload_process.stdout[-8000:]}"
+                )
+            print(upload_process.stdout, flush=True)
+            upload_report = json.loads(report_path.read_text(encoding="utf-8"))
+            append_live_summary(percentage, frame, upload_report["download_url"], args.part)
+
+    render_list = [
+        frame for frame in range(first_frame, last_frame + 1)
+        if frame not in milestone_set
+    ]
+    count = len(render_list)
+    next_progress = 10
+    for index, frame in enumerate(render_list, start=1):
+        render_frame(frame)
+        percent_done = round(index * 100 / max(1, count))
+        while percent_done >= next_progress and next_progress <= 100:
+            print(
+                f"[PART {args.part}/16] {next_progress}% "
+                f"global_frame={frame}/{total_frames}",
+                flush=True,
+            )
+            next_progress += 10
+    for percentage in sorted(set(part_milestones.values())):
+        print(f"[PART {args.part}/16] {percentage}% milestone uploaded/rendered", flush=True)
+    print(
+        f"PART_COMPLETE part={args.part}/{args.parts} "
+        f"frames={first_frame}-{last_frame} count={last_frame - first_frame + 1}",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

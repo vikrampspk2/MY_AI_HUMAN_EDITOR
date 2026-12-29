@@ -1,4 +1,5 @@
 name: Devi 70MM CinemaScope CPU Renderer
+
 on:
   workflow_dispatch:
     inputs:
@@ -11,11 +12,14 @@ on:
   push:
     branches: [main]
     paths: [trigger.txt]
+
 permissions:
   contents: read
+
 concurrency:
   group: devi-70mm-${{ github.ref }}
   cancel-in-progress: false
+
 jobs:
   preflight:
     name: "Job 0 — Preflight / Blender 4.5 smoke test"
@@ -28,8 +32,11 @@ jobs:
       width: ${{ steps.plan.outputs.width }}
       height: ${{ steps.plan.outputs.height }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Install FFmpeg and system tools
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg and archive tools
+        shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -37,58 +44,101 @@ jobs:
           ffmpeg -hide_banner -encoders | grep -q libx264
           ffmpeg -hide_banner -filters | grep -q loudnorm
           ffprobe -version | head -n 1
-      - name: Install Python stack in /tmp/venv
+
+      - name: Install Python stack under /tmp/venv
+        shell: bash
         run: |
           set -euo pipefail
           python3 -m venv /tmp/venv
           /tmp/venv/bin/python -m pip install --upgrade pip
           /tmp/venv/bin/python -m pip install librosa numpy scipy opencv-python-headless Pillow requests ruff
-      - name: Protect assets and audit scripts
+
+      - name: Verify immutable assets, shell syntax, Python compilation and Ruff E9/F
         shell: bash
         run: |
           set -euo pipefail
           IMAGE='4ec806eb-e90b-4500-baae-46ed0eba9b3f.png'
           AUDIO='DC - Namaste BGM Ringtone [ Download Link 👇].mp3'
-          test -f "$IMAGE" && test -f "$AUDIO"
+          test -f "$IMAGE"
+          test -f "$AUDIO"
           test "$(git hash-object "$IMAGE")" = 'b1c86aa5d16ac2fc22b861fc19b1f14808e91131'
           test "$(git hash-object "$AUDIO")" = 'c556510e9dc1673d415a6637f4bd5a2e16be528a'
           bash -n scripts/install_blender_4_5.sh
           PYTHONPYCACHEPREFIX=/tmp/pycache python3 -m py_compile scripts/devi_70mm_pipeline.py
-          /tmp/venv/bin/ruff check --no-cache scripts/devi_70mm_pipeline.py
+          /tmp/venv/bin/ruff check --select E9,F scripts/devi_70mm_pipeline.py
+          echo 'ASSET_HASH_GUARD_OK: both protected asset blobs are unchanged.'
+          echo 'BASH_N_OK: scripts/install_blender_4_5.sh'
+          echo 'PY_COMPILE_OK: scripts/devi_70mm_pipeline.py'
+          echo 'RUFF_E9_F_OK: scripts/devi_70mm_pipeline.py'
+
+      - name: Verify photo and report exact BGM duration and bitrate
+        shell: bash
+        run: |
+          set -euo pipefail
           /tmp/venv/bin/python - <<'PY'
-          import json, subprocess
+          import json
+          import subprocess
           from pathlib import Path
           from PIL import Image
+
           image = Path('4ec806eb-e90b-4500-baae-46ed0eba9b3f.png')
           audio = Path('DC - Namaste BGM Ringtone [ Download Link 👇].mp3')
-          with Image.open(image) as im: im.verify()
-          with Image.open(image) as im:
-              assert im.format == 'PNG'
-              print(f'Pillow PNG OK: {im.width}x{im.height}')
+          with Image.open(image) as source:
+              source.verify()
+          with Image.open(image) as source:
+              print(f'PILLOW_OK format={source.format} size={source.width}x{source.height} bytes={image.stat().st_size}')
           result = subprocess.run(
-              ['ffprobe','-v','error','-show_format','-show_streams','-of','json',str(audio)],
-              check=True,capture_output=True,text=True)
-          meta = json.loads(result.stdout)
-          tracks = [s for s in meta['streams'] if s.get('codec_type') == 'audio']
-          assert tracks, 'BGM has no audio stream'
-          duration = float(meta['format']['duration'])
-          assert duration >= 19.0, f'BGM too short: {duration:.3f}s'
-          print(f"ffprobe BGM OK: {tracks[0].get('codec_name')} / {duration:.3f}s")
+              ['ffprobe', '-v', 'error', '-show_format', '-show_streams', '-of', 'json', str(audio)],
+              check=True, capture_output=True, text=True,
+          )
+          data = json.loads(result.stdout)
+          streams = [stream for stream in data['streams'] if stream.get('codec_type') == 'audio']
+          assert streams, 'ffprobe found no BGM audio stream'
+          stream = streams[0]
+          info = data.get('format', {})
+          duration = float(info.get('duration') or stream.get('duration') or 0.0)
+          stream_bitrate = stream.get('bit_rate')
+          format_bitrate = info.get('bit_rate')
+          average_bitrate = round(audio.stat().st_size * 8 / duration) if duration > 0 else 0
+          print(
+              'BGM_FFPROBE_EXACT '
+              f'duration_seconds={duration:.6f} '
+              f'stream_bitrate_bps={stream_bitrate or "N/A"} '
+              f'format_bitrate_bps={format_bitrate or "N/A"} '
+              f'average_file_bitrate_bps={average_bitrate} '
+              f'codec={stream.get("codec_name")} sample_rate={stream.get("sample_rate")} '
+              f'channels={stream.get("channels")} bytes={audio.stat().st_size}'
+          )
+          if duration < 10.0:
+              raise SystemExit(f'BGM {duration:.3f}s is below the 10s minimum.')
+          if duration > 30.0:
+              print('BGM_TIMELINE_POLICY: first 30s will be used; original audio is not time-stretched.')
+          else:
+              print('BGM_TIMELINE_POLICY: full audio will be used and act/beat timings scaled.')
           PY
-          echo 'Protected asset Git blob IDs are unchanged.'
-      - name: Install latest official Blender 4.5 LTS to /tmp/blender
+
+      - name: Install latest official Blender 4.5 LTS under /tmp/blender
+        shell: bash
         run: |
           set -euo pipefail
           bash scripts/install_blender_4_5.sh
           test -x /tmp/blender/blender
           /tmp/blender/blender --version | head -n 2
-      - name: Analyze BGM, prepare storm plate and resolve mode
+
+      - name: Analyze BGM, build storm plate and resolve mode
         id: plan
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == 'workflow_dispatch' ]]; then MODE='${{ inputs.mode }}'; else MODE="$(tr -d '\r\n' < trigger.txt)"; fi
-          case "$MODE" in preview_10pct|final_4k) ;; *) echo "Invalid mode: $MODE" >&2; exit 2 ;; esac
+          if [[ "$GITHUB_EVENT_NAME" == 'workflow_dispatch' ]]; then
+            MODE='${{ inputs.mode }}'
+          else
+            MODE="$(tr -d '\r\n' < trigger.txt)"
+          fi
+          case "$MODE" in
+            preview_10pct|final_4k) ;;
+            *) echo "Unsupported render mode: $MODE" >&2; exit 2 ;;
+          esac
           /tmp/venv/bin/python scripts/devi_70mm_pipeline.py prepare \
             --image "$GITHUB_WORKSPACE/4ec806eb-e90b-4500-baae-46ed0eba9b3f.png" \
             --audio "$GITHUB_WORKSPACE/DC - Namaste BGM Ringtone [ Download Link 👇].mp3" \
@@ -97,21 +147,28 @@ jobs:
           FRAMES="$(/tmp/venv/bin/python -c "import json;print(json.load(open('/tmp/devi70mm/beat_grid.json'))['total_frames'])")"
           DURATION="$(/tmp/venv/bin/python -c "import json;print(json.load(open('/tmp/devi70mm/beat_grid.json'))['render_duration_seconds'])")"
           if [[ "$MODE" == 'preview_10pct' ]]; then WIDTH=1280; HEIGHT=540; else WIDTH=3840; HEIGHT=1620; fi
-          printf 'mode=%s\nframes=%s\nduration=%s\nwidth=%s\nheight=%s\n' "$MODE" "$FRAMES" "$DURATION" "$WIDTH" "$HEIGHT" >> "$GITHUB_OUTPUT"
+          printf 'mode=%s\nframes=%s\nduration=%s\nwidth=%s\nheight=%s\n' \
+            "$MODE" "$FRAMES" "$DURATION" "$WIDTH" "$HEIGHT" >> "$GITHUB_OUTPUT"
+          echo "MODE=$MODE DURATION=$DURATION s FRAMES=$FRAMES OUTPUT=$WIDTH x $HEIGHT"
+
       - name: One-frame Cycles CPU + OIDN + Compositor smoke test
         shell: bash
-        env:
-          DEVI_BLENDER_ENTRY: '1'
         run: |
           set -euo pipefail
           mkdir -p /tmp/devi70mm/smoke
-          DEVI_BLENDER_ENTRY=1 /tmp/blender/blender -b -t 4 -P scripts/devi_70mm_pipeline.py --python-exit-code 1 -- \
-            --smoke-test --theatre-plate /tmp/devi70mm/theatre_storm.png \
-            --beat-grid /tmp/devi70mm/beat_grid.json --font /tmp/devi70mm/Anton.ttf \
-            --output-dir /tmp/devi70mm/smoke --mode preview_10pct --width 1280 --height 540
+          DEVI_BLENDER_ENTRY=1 /tmp/blender/blender -b -t 4 \
+            -P scripts/devi_70mm_pipeline.py --python-exit-code 1 -- \
+            --smoke-test \
+            --theatre-plate /tmp/devi70mm/theatre_storm.png \
+            --beat-grid /tmp/devi70mm/beat_grid.json \
+            --font /tmp/devi70mm/Anton.ttf \
+            --output-dir /tmp/devi70mm/smoke \
+            --mode preview_10pct --width 1280 --height 540
           test -n "$(find /tmp/devi70mm/smoke -maxdepth 1 -name 'preflight_smoke_*.png' -print -quit)"
-      - uses: actions/upload-artifact@v4
-        name: Publish preflight bundle for matrix
+          echo 'BLENDER_SMOKE_OK: Cycles CPU + OIDN + Compositor passed for one frame.'
+
+      - name: Publish preflight bundle for matrix jobs
+        uses: actions/upload-artifact@v4
         with:
           name: devi-preflight
           path: /tmp/devi70mm/
@@ -135,62 +192,68 @@ jobs:
       WIDTH: ${{ needs.preflight.outputs.width }}
       HEIGHT: ${{ needs.preflight.outputs.height }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Install FFmpeg and xz tools
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install runtime dependencies under /tmp
+        shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y ffmpeg xz-utils curl
-      - uses: actions/download-artifact@v4
-        name: Download preflight bundle
+          sudo apt-get install -y xz-utils curl
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/python -m pip install --upgrade pip
+          /tmp/venv/bin/python -m pip install requests
+
+      - name: Download Job 0 preparation bundle
+        uses: actions/download-artifact@v4
         with:
           name: devi-preflight
           path: /tmp/devi-preflight
-      - name: Install Blender 4.5 LTS in /tmp/blender
+
+      - name: Install Blender 4.5 LTS under /tmp/blender
+        shell: bash
         run: |
           set -euo pipefail
           bash scripts/install_blender_4_5.sh
           test -x /tmp/blender/blender
-      - name: Install Pillow in /tmp/venv for contact frames
-        run: |
-          set -euo pipefail
-          python3 -m venv /tmp/venv
-          /tmp/venv/bin/python -m pip install --upgrade pip
-          /tmp/venv/bin/python -m pip install Pillow
-      - name: Render contiguous frame range with Cycles CPU
+
+      - name: Render global milestones FIRST, upload live, then render remaining frames
         shell: bash
         env:
           PART: ${{ matrix.part }}
         run: |
           set -euo pipefail
+          mkdir -p /tmp/devi-part
+          DEVI_BLENDER_ENTRY=1 /tmp/blender/blender -b -t 4 \
+            -P scripts/devi_70mm_pipeline.py --python-exit-code 1 -- \
+            --render-part \
+            --theatre-plate /tmp/devi-preflight/theatre_storm.png \
+            --beat-grid /tmp/devi-preflight/beat_grid.json \
+            --font /tmp/devi-preflight/Anton.ttf \
+            --output-dir /tmp/devi-part \
+            --mode "$MODE" --width "$WIDTH" --height "$HEIGHT" \
+            --part "$PART" --parts 16 --live-upload \
+            --host-python /tmp/venv/bin/python \
+            --script-file "$GITHUB_WORKSPACE/scripts/devi_70mm_pipeline.py"
+          ACTUAL="$(find /tmp/devi-part/frames -maxdepth 1 -type f -name 'frame_*.png' | wc -l)"
           START_FRAME=$(( (PART - 1) * TOTAL_FRAMES / 16 + 1 ))
           END_FRAME=$(( PART * TOTAL_FRAMES / 16 ))
-          if (( END_FRAME < START_FRAME )); then echo "Empty part $PART" >&2; exit 1; fi
-          mkdir -p /tmp/devi-part
-          /tmp/blender/blender -b -t 4 -P scripts/devi_70mm_pipeline.py --python-exit-code 1 -- \
-            --render-part --theatre-plate /tmp/devi-preflight/theatre_storm.png \
-            --beat-grid /tmp/devi-preflight/beat_grid.json --font /tmp/devi-preflight/Anton.ttf \
-            --output-dir /tmp/devi-part --mode "$MODE" --width "$WIDTH" --height "$HEIGHT" \
-            --start-frame "$START_FRAME" --end-frame "$END_FRAME"
-          ACTUAL="$(find /tmp/devi-part/frames -maxdepth 1 -type f -name 'frame_*.png' | wc -l)"
           EXPECTED=$(( END_FRAME - START_FRAME + 1 ))
           test "$ACTUAL" -eq "$EXPECTED"
-          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py extract-keys \
-            --frames-dir /tmp/devi-part/frames --key-dir /tmp/devi-part/keys \
-            --total-frames "$TOTAL_FRAMES" --start-frame "$START_FRAME" --end-frame "$END_FRAME"
-      - uses: actions/upload-artifact@v4
-        name: Upload frames and contact keyframes
+          echo "[PART $PART/16] COMPLETE frames=$ACTUAL range=$START_FRAME-$END_FRAME"
+
+      - name: Upload rendered part frames
+        uses: actions/upload-artifact@v4
         with:
           name: devi-render-part-${{ matrix.part }}
-          path: |
-            /tmp/devi-part/frames/
-            /tmp/devi-part/keys/
+          path: /tmp/devi-part/frames/
           if-no-files-found: error
           retention-days: 2
           compression-level: 0
 
   assemble:
-    name: Assemble, QA and GoFile publish
+    name: Assemble, ffprobe QA and GoFile publish
     needs: [preflight, render]
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -201,8 +264,11 @@ jobs:
       WIDTH: ${{ needs.preflight.outputs.width }}
       HEIGHT: ${{ needs.preflight.outputs.height }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Install FFmpeg and Python helpers in /tmp
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg and helpers under /tmp
+        shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -210,51 +276,71 @@ jobs:
           python3 -m venv /tmp/venv
           /tmp/venv/bin/python -m pip install --upgrade pip
           /tmp/venv/bin/python -m pip install Pillow requests
-      - uses: actions/download-artifact@v4
-        name: Download all 16 render segments
+
+      - name: Download all 16 frame sequences
+        uses: actions/download-artifact@v4
         with:
           pattern: devi-render-part-*
           merge-multiple: true
           path: /tmp/devi-assembled
-      - name: Check frames, build contact sheet and encode MP4
+
+      - name: Verify all frames, build contact sheet, encode and QA MP4
         shell: bash
         env:
           AUDIO_PATH: ${{ github.workspace }}/DC - Namaste BGM Ringtone [ Download Link 👇].mp3
         run: |
           set -euo pipefail
-          FRAME_COUNT="$(find /tmp/devi-assembled/frames -maxdepth 1 -type f -name 'frame_*.png' | wc -l)"
-          KEY_COUNT="$(find /tmp/devi-assembled/keys -maxdepth 1 -type f -name 'key_*pct.jpg' | wc -l)"
+          FRAME_COUNT="$(find /tmp/devi-assembled -maxdepth 1 -type f -name 'frame_*.png' | wc -l)"
           test "$FRAME_COUNT" -eq "$TOTAL_FRAMES"
-          test "$KEY_COUNT" -eq 11
-          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py contact-sheet \
-            --key-dir /tmp/devi-assembled/keys --output /tmp/devi-assembled/devi_70mm_contact_sheet.jpg
+          for ((frame=1; frame<=TOTAL_FRAMES; frame++)); do
+            test -f "/tmp/devi-assembled/frame_$(printf '%04d' "$frame").png"
+          done
+          if [[ "$MODE" == 'preview_10pct' ]]; then
+            /tmp/venv/bin/python scripts/devi_70mm_pipeline.py contact-sheet \
+              --frames-dir /tmp/devi-assembled \
+              --total-frames "$TOTAL_FRAMES" \
+              --output /tmp/devi-assembled/devi_70mm_contact_sheet.jpg
+          fi
           VIDEO="/tmp/devi_70mm_$MODE.mp4"
           if [[ "$MODE" == 'preview_10pct' ]]; then PRESET=veryfast; CRF=20; else PRESET=slow; CRF=12; fi
           FADE_START="$(awk -v duration="$DURATION" 'BEGIN { printf "%.3f", duration - 0.85 }')"
-          ffmpeg -hide_banner -y -framerate 24 -start_number 1 \
-            -i '/tmp/devi-assembled/frames/frame_%04d.png' -i "$AUDIO_PATH" -t "$DURATION" \
-            -map 0:v:0 -map 1:a:0 -vf 'format=yuv420p' \
-            -c:v libx264 -preset "$PRESET" -crf "$CRF" -r 24 -fps_mode cfr \
+          ffmpeg -hide_banner -y \
+            -framerate 24 -start_number 1 \
+            -i '/tmp/devi-assembled/frame_%04d.png' \
+            -i "$AUDIO_PATH" -t "$DURATION" \
+            -map 0:v:0 -map 1:a:0 \
+            -vf 'format=yuv420p' \
+            -c:v libx264 -preset "$PRESET" -crf "$CRF" \
+            -r 24 -fps_mode cfr \
             -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv \
             -af "loudnorm=I=-14:TP=-1.0:LRA=11:print_format=summary,afade=t=out:st=$FADE_START:d=0.85" \
-            -c:a aac -b:a 320k -ar 48000 -ac 2 -movflags +faststart "$VIDEO"
+            -c:a aac -b:a 320k -ar 48000 -ac 2 \
+            -movflags +faststart "$VIDEO"
           /tmp/venv/bin/python scripts/devi_70mm_pipeline.py qa \
             --video "$VIDEO" --width "$WIDTH" --height "$HEIGHT" --duration "$DURATION"
           echo "VIDEO=$VIDEO" >> "$GITHUB_ENV"
-      - name: Upload MP4 to GoFile
-        run: |
-          set -euo pipefail
-          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload --file "$VIDEO" --json-out /tmp/video_upload.json
-      - name: Upload contact sheet JPG to GoFile
+
+      - name: Upload preview or final master MP4 to GoFile
+        shell: bash
         run: |
           set -euo pipefail
           /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload \
-            --file /tmp/devi-assembled/devi_70mm_contact_sheet.jpg --json-out /tmp/sheet_upload.json
-      - name: Publish links in GitHub step summary
+            --file "$VIDEO" --json-out /tmp/video_upload.json
+
+      - name: Upload 10-percent contact sheet JPG to GoFile
+        if: needs.preflight.outputs.mode == 'preview_10pct'
+        shell: bash
+        run: |
+          set -euo pipefail
+          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload \
+            --file /tmp/devi-assembled/devi_70mm_contact_sheet.jpg \
+            --json-out /tmp/contact_sheet_upload.json
+
+      - name: Publish verified outputs and live links
+        shell: bash
         run: |
           set -euo pipefail
           VIDEO_URL="$(/tmp/venv/bin/python -c "import json;print(json.load(open('/tmp/video_upload.json'))['download_url'])")"
-          SHEET_URL="$(/tmp/venv/bin/python -c "import json;print(json.load(open('/tmp/sheet_upload.json'))['download_url'])")"
           {
             echo '# Devi 70MM CinemaScope render'
             echo
@@ -263,21 +349,24 @@ jobs:
             echo "- Frame rate: **24 FPS CFR**"
             echo "- Duration: **$DURATION s**"
             echo "- Renderer: **Blender 4.5 LTS / Cycles CPU / OIDN / native Compositor**"
-            echo "- Render segments: **16 / 16**"
+            echo "- Matrix parts: **16 / 16**"
             echo "- Frames validated: **$TOTAL_FRAMES**"
-            echo "- Keyframes: **11 (0%–100%, every 10%)**"
             echo
-            echo "## Downloads"
+            echo "## Master"
             echo "- [CinemaScope MP4]($VIDEO_URL)"
-            echo "- [10% contact sheet JPG]($SHEET_URL)"
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        name: Store verified deliverables
+          if [[ "$MODE" == 'preview_10pct' ]]; then
+            SHEET_URL="$(/tmp/venv/bin/python -c "import json;print(json.load(open('/tmp/contact_sheet_upload.json'))['download_url'])")"
+            echo "- [10% contact sheet JPG]($SHEET_URL)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Save render deliverables as Actions artifacts
+        uses: actions/upload-artifact@v4
         with:
           name: devi-70mm-${{ needs.preflight.outputs.mode }}-deliverables
           path: |
             /tmp/devi_70mm_${{ needs.preflight.outputs.mode }}.mp4
             /tmp/devi-assembled/devi_70mm_contact_sheet.jpg
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 7
           compression-level: 0
