@@ -1,8 +1,10 @@
 # Devi 70mm Render Status
 
-- STATE: LAUNCHED
+- STATE: QUEUED
 - MODE: PREVIEW_GATE
-- START_TIME_IST: 2026-12-29 13:03:52 IST
+- ELAPSED_SECONDS: 180
+- ELAPSED_MINUTES: 3
+- LAST_CHECK_IST: 2026-12-29 13:06:55 IST
 - KAGGLE_KERNEL: vikky06/devi-70mm-4k-master
 - GITHUB_ACTION_RUN: https://github.com/vikrampspk2/MY_AI_HUMAN_EDITOR/actions/runs/52473730260
-- NOTE: Kaggle kernel submitted; polling has not yet confirmed completion.
+- POLL_LOG: See kaggle-poll.log in the Actions runner; final kernel logs will be attached below.
