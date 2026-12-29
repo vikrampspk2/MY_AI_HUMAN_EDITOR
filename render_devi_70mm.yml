@@ -1,0 +1,435 @@
+name: Devi 70mm Kaggle GPU Preview
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Render mode
+        required: true
+        type: choice
+        options:
+          - PREVIEW_GATE
+          - FINAL_4K
+        default: PREVIEW_GATE
+  push:
+    branches:
+      - main
+    paths:
+      - 'trigger.txt'
+      - 'kaggle_kernel/**'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: devi-70mm-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  render:
+    # Kernel-code commits also match the path filter, but only trigger.txt commits launch a run.
+    if: >-
+      github.event_name != 'push' ||
+      contains(github.event.head_commit.added, 'trigger.txt') ||
+      contains(github.event.head_commit.modified, 'trigger.txt') ||
+      contains(github.event.head_commit.removed, 'trigger.txt')
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+      KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+      PYTHONUNBUFFERED: '1'
+
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Resolve run mode
+        id: mode
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            MODE="${{ github.event.inputs.mode }}"
+          else
+            MODE="$(python - <<'PY'
+          from pathlib import Path
+          p = Path('trigger.txt')
+          print(p.read_text(encoding='utf-8').strip() if p.exists() else '')
+          PY
+          )"
+          fi
+          case "$MODE" in
+            PREVIEW_GATE|FINAL_4K) ;;
+            *) echo "Invalid mode: '$MODE'" >&2; exit 2 ;;
+          esac
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "MODE=$MODE" >> "$GITHUB_ENV"
+          echo "Resolved mode: $MODE"
+
+      - name: Install Kaggle CLI and configure credentials
+        id: auth
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${KAGGLE_USERNAME:-}" || -z "${KAGGLE_KEY:-}" ]]; then
+            echo 'Missing KAGGLE_USERNAME or KAGGLE_KEY repository secret.' >&2
+            exit 1
+          fi
+          python -m pip install --upgrade pip
+          python -m pip install --upgrade kaggle
+          mkdir -p "$HOME/.kaggle"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          p = Path.home() / '.kaggle' / 'kaggle.json'
+          p.write_text(json.dumps({
+              'username': os.environ['KAGGLE_USERNAME'],
+              'key': os.environ['KAGGLE_KEY'],
+          }), encoding='utf-8')
+          p.chmod(0o600)
+          slug = ''.join(c for c in os.environ['KAGGLE_USERNAME'].lower() if c.isalnum() or c == '-')
+          if not slug:
+              raise SystemExit('Kaggle username could not be converted to a valid slug.')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+              f.write(f'kaggle_user_lower={slug}\n')
+          PY
+          kaggle --version
+
+      - name: Stage assets and publish private Kaggle dataset
+        id: dataset
+        if: steps.auth.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          KAGGLE_USER_LOWER: ${{ steps.auth.outputs.kaggle_user_lower }}
+          RUN_MODE: ${{ steps.mode.outputs.mode }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, shutil
+          from pathlib import Path
+          root = Path.cwd()
+          images = sorted(p for p in root.glob('*.png') if p.is_file())
+          audios = sorted(p for p in root.glob('*.mp3') if p.is_file())
+          if len(images) != 1:
+              raise SystemExit(f'Expected exactly one root PNG, found {len(images)}: {[p.name for p in images]}')
+          if len(audios) != 1:
+              raise SystemExit(f'Expected exactly one root MP3, found {len(audios)}: {[p.name for p in audios]}')
+          target = root / 'kaggle_assets'
+          if target.exists():
+              shutil.rmtree(target)
+          target.mkdir(parents=True)
+          shutil.copy2(images[0], target / 'devi_wide.png')
+          shutil.copy2(audios[0], target / 'bgm.mp3')
+          (target / 'run_config.json').write_text(json.dumps({
+              'mode': os.environ['RUN_MODE'],
+              'run_id': os.environ['GITHUB_RUN_ID'],
+          }, indent=2), encoding='utf-8')
+          metadata = {
+              'title': 'Devi 70mm private render assets',
+              'id': f"{os.environ['KAGGLE_USER_LOWER']}/devi-70mm-assets",
+              'licenses': [{'name': 'other'}],
+              'description': 'Private processing inputs for the Devi 70mm render pipeline. Original music and image rights remain with their respective rights holders; this private dataset is not a public redistribution grant.',
+          }
+          (target / 'dataset-metadata.json').write_text(json.dumps(metadata, indent=2), encoding='utf-8')
+          print(f"Staged image: {images[0].name} -> kaggle_assets/devi_wide.png")
+          print(f"Staged audio: {audios[0].name} -> kaggle_assets/bgm.mp3")
+          PY
+          DATASET_ID="${KAGGLE_USER_LOWER}/devi-70mm-assets"
+          if kaggle datasets status "$DATASET_ID" > dataset-status.txt 2>&1; then
+            kaggle datasets version -p kaggle_assets -m "Update render run ${GITHUB_RUN_ID}" --dir-mode zip
+          else
+            kaggle datasets create -p kaggle_assets --dir-mode zip
+          fi
+          ready=0
+          for attempt in $(seq 1 20); do
+            set +e
+            STATUS_OUTPUT="$(kaggle datasets status "$DATASET_ID" 2>&1)"
+            STATUS_RC=$?
+            set -e
+            printf '%s\n' "$STATUS_OUTPUT"
+            if [[ $STATUS_RC -eq 0 ]] && printf '%s' "$STATUS_OUTPUT" | grep -Eiq 'ready|complete'; then
+              ready=1
+              break
+            fi
+            if printf '%s' "$STATUS_OUTPUT" | grep -Eiq 'error|failed|invalid'; then
+              echo 'Kaggle dataset status reports a terminal error.' >&2
+              exit 1
+            fi
+            sleep 15
+          done
+          if [[ $ready -ne 1 ]]; then
+            echo 'Dataset did not report ready/complete within 5 minutes.' >&2
+            exit 1
+          fi
+          echo "dataset_id=$DATASET_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Render Kaggle kernel metadata and push GPU kernel
+        id: kernel
+        if: steps.dataset.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          KAGGLE_USER_LOWER: ${{ steps.auth.outputs.kaggle_user_lower }}
+          DATASET_ID: ${{ steps.dataset.outputs.dataset_id }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          metadata = {
+              'id': f"{os.environ['KAGGLE_USER_LOWER']}/devi-70mm-4k-master",
+              'title': 'devi-70mm-4k-master',
+              'code_file': 'devi_70mm_pipeline.py',
+              'language': 'python',
+              'kernel_type': 'script',
+              'is_private': True,
+              'enable_gpu': True,
+              'enable_internet': True,
+              'dataset_sources': [os.environ['DATASET_ID']],
+          }
+          p = Path('kaggle_kernel/kernel-metadata.json')
+          p.write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
+          json.loads(p.read_text(encoding='utf-8'))
+          PY
+          KERNEL_ID="${KAGGLE_USER_LOWER}/devi-70mm-4k-master"
+          echo "kernel_id=$KERNEL_ID" >> "$GITHUB_OUTPUT"
+          kaggle kernels push -p kaggle_kernel
+
+      - name: Commit initial LAUNCHED status
+        if: always() && steps.kernel.outcome == 'success'
+        shell: bash
+        env:
+          MODE: ${{ steps.mode.outputs.mode }}
+          KAGGLE_USER_LOWER: ${{ steps.auth.outputs.kaggle_user_lower }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          cat > STATUS.md <<EOF
+          # Devi 70mm Render Status
+
+          - STATE: LAUNCHED
+          - MODE: ${MODE}
+          - START_TIME_IST: $(TZ=Asia/Kolkata date '+%Y-%m-%d %H:%M:%S %Z')
+          - KAGGLE_KERNEL: ${KAGGLE_USER_LOWER}/devi-70mm-4k-master
+          - GITHUB_ACTION_RUN: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          - NOTE: Kaggle kernel submitted; polling has not yet confirmed completion.
+          EOF
+          git pull --rebase origin main || true
+          git add STATUS.md
+          git commit -m "chore: mark Devi 70mm render launched [skip ci]" || true
+          git push origin HEAD:main
+
+      - name: Poll Kaggle kernel and update live status
+        id: poll
+        if: always() && steps.kernel.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          KERNEL_ID: ${{ steps.kernel.outputs.kernel_id }}
+          MODE: ${{ steps.mode.outputs.mode }}
+          KAGGLE_USER_LOWER: ${{ steps.auth.outputs.kaggle_user_lower }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          elapsed=0
+          last_state='QUEUED'
+          final_state='TIMEOUT'
+          while [[ $elapsed -le 18000 ]]; do
+            set +e
+            status_output="$(kaggle kernels status "$KERNEL_ID" 2>&1)"
+            status_rc=$?
+            set -e
+            printf '[%ss] %s\n' "$elapsed" "$status_output" | tee -a kaggle-poll.log
+            if [[ $status_rc -ne 0 ]]; then
+              last_state='STATUS_QUERY_ERROR'
+              printf 'kaggle kernels status failed (exit %s)\n%s\n' "$status_rc" "$status_output" >> kaggle-poll.log
+              final_state='ERROR'
+              break
+            fi
+            lowered="$(printf '%s' "$status_output" | tr '[:upper:]' '[:lower:]')"
+            if [[ "$lowered" == *'complete'* ]]; then
+              last_state='COMPLETE'; final_state='COMPLETE'; break
+            elif [[ "$lowered" == *'error'* || "$lowered" == *'failed'* ]]; then
+              last_state='ERROR'; final_state='ERROR'; break
+            elif [[ "$lowered" == *'cancel'* ]]; then
+              last_state='CANCELLED'; final_state='ERROR'; break
+            elif [[ "$lowered" == *'running'* ]]; then
+              last_state='RUNNING'
+            elif [[ "$lowered" == *'queue'* ]]; then
+              last_state='QUEUED'
+            else
+              last_state='UNKNOWN'
+            fi
+            if (( elapsed > 0 && elapsed % 180 == 0 )); then
+              git pull --rebase origin main || true
+              cat > STATUS.md <<EOF
+          # Devi 70mm Render Status
+
+          - STATE: ${last_state}
+          - MODE: ${MODE}
+          - ELAPSED_SECONDS: ${elapsed}
+          - ELAPSED_MINUTES: $((elapsed / 60))
+          - LAST_CHECK_IST: $(TZ=Asia/Kolkata date '+%Y-%m-%d %H:%M:%S %Z')
+          - KAGGLE_KERNEL: ${KERNEL_ID}
+          - GITHUB_ACTION_RUN: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          - POLL_LOG: See kaggle-poll.log in the Actions runner; final kernel logs will be attached below.
+          EOF
+              git add STATUS.md
+              git commit -m "chore: update Devi 70mm live status [skip ci]" || true
+              git push origin HEAD:main
+            fi
+            sleep 45
+            elapsed=$((elapsed + 45))
+          done
+          echo "RUN_STATE=$final_state" >> "$GITHUB_ENV"
+          echo "RUN_ELAPSED_SECONDS=$elapsed" >> "$GITHUB_ENV"
+          echo "run_state=$final_state" >> "$GITHUB_OUTPUT"
+          echo "elapsed_seconds=$elapsed" >> "$GITHUB_OUTPUT"
+
+      - name: Retrieve Kaggle output and logs
+        id: output
+        if: always() && steps.auth.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          KERNEL_ID: ${{ steps.kernel.outputs.kernel_id }}
+        run: |
+          set +e
+          mkdir -p kaggle_out
+          if [[ -n "${KERNEL_ID:-}" ]]; then
+            kaggle kernels output "$KERNEL_ID" -p kaggle_out --force > kaggle-output-fetch.log 2>&1
+            kaggle kernels logs "$KERNEL_ID" > kaggle-kernel-log.txt 2>&1
+          else
+            echo 'Kernel was not pushed; no Kaggle output is available.' > kaggle-output-fetch.log
+          fi
+          cp kaggle-poll.log kaggle_out/ 2>/dev/null || true
+          cp kaggle-output-fetch.log kaggle_out/ 2>/dev/null || true
+          cp kaggle-kernel-log.txt kaggle_out/ 2>/dev/null || true
+          exit 0
+
+      - name: Publish final STATUS.md and step summary
+        id: report
+        if: always()
+        shell: bash
+        env:
+          MODE: ${{ steps.mode.outputs.mode }}
+          KERNEL_ID: ${{ steps.kernel.outputs.kernel_id }}
+          AUTH_OUTCOME: ${{ steps.auth.outcome }}
+          DATASET_OUTCOME: ${{ steps.dataset.outcome }}
+          KERNEL_OUTCOME: ${{ steps.kernel.outcome }}
+          POLL_OUTCOME: ${{ steps.poll.outcome }}
+          RUN_STATE_ENV: ${{ env.RUN_STATE }}
+          RUN_ELAPSED_SECONDS_ENV: ${{ env.RUN_ELAPSED_SECONDS }}
+        run: |
+          set -euo pipefail
+          mkdir -p kaggle_out
+          python - <<'PY'
+          import json, os, shutil
+          from pathlib import Path
+          out = Path('kaggle_out')
+          telemetry_path = out / 'telemetry.json'
+          if telemetry_path.exists():
+              try:
+                  telemetry = json.loads(telemetry_path.read_text(encoding='utf-8'))
+              except Exception as exc:
+                  telemetry = {'state': 'ERROR', 'telemetry_parse_error': repr(exc)}
+          else:
+              telemetry = {'state': 'ERROR', 'note': 'Kaggle telemetry.json was not returned.'}
+          previews = out / 'previews'
+          if os.environ.get('MODE') == 'PREVIEW_GATE' and previews.exists():
+              dest = Path('previews')
+              dest.mkdir(exist_ok=True)
+              for item in previews.glob('*.png'):
+                  shutil.copy2(item, dest / item.name)
+          (Path('telemetry-summary.json')).write_text(json.dumps(telemetry, indent=2, default=str), encoding='utf-8')
+          PY
+          AUTH_OUTCOME='${AUTH_OUTCOME:-skipped}'
+          DATASET_OUTCOME='${DATASET_OUTCOME:-skipped}'
+          KERNEL_OUTCOME='${KERNEL_OUTCOME:-skipped}'
+          POLL_OUTCOME='${POLL_OUTCOME:-skipped}'
+          STATE="${RUN_STATE_ENV:-ERROR}"
+          if [[ "$AUTH_OUTCOME" != success || "$DATASET_OUTCOME" != success || "$KERNEL_OUTCOME" != success || "$POLL_OUTCOME" != success ]]; then
+            STATE='ERROR'
+          fi
+          if [[ "$STATE" == 'TIMEOUT' || "$STATE" == 'UNKNOWN' || "$STATE" == 'STATUS_QUERY_ERROR' ]]; then STATE='ERROR'; fi
+          export STATE AUTH_OUTCOME DATASET_OUTCOME KERNEL_OUTCOME POLL_OUTCOME
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          p = Path('telemetry-summary.json')
+          data = json.loads(p.read_text(encoding='utf-8')) if p.exists() else {}
+          stages = data.get('stage_times_seconds', {})
+          def val(key):
+              return stages.get(key, data.get(key, 'not reported'))
+          state = os.environ.get('STATE', 'ERROR')
+          if data.get('state') not in (None, 'COMPLETE'):
+              state = 'ERROR'
+          lines = [
+              '# Devi 70mm Render Status',
+              '',
+              f'- STATE: {state}',
+              f"- MODE: {os.environ.get('MODE', 'unknown')}",
+              f"- KAGGLE_KERNEL: {os.environ.get('KERNEL_ID') or 'not created'}",
+              f"- GITHUB_ACTION_RUN: https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
+              f"- FINAL_CHECK_IST: {os.popen('TZ=Asia/Kolkata date \'+%Y-%m-%d %H:%M:%S %Z\'').read().strip()}",
+              '',
+              '## Stage timings (seconds)',
+              f'- Setup: {val("setup")}',
+              f'- BGM download/analysis: {val("bgm_analysis")}',
+              f'- Act 1 Blender render / frame: {val("act1_blender_sec_per_frame")}',
+              f'- Act 2 image/VFX: {val("act2_vfx")}',
+              f'- Act 3 Blender render / frame: {val("act3_blender_sec_per_frame")}',
+              f'- FFmpeg encode: {val("ffmpeg_encode")}',
+              f'- GoFile upload: {val("gofile_upload")}',
+              f'- Total seconds: {data.get("total_seconds", os.environ.get("RUN_ELAPSED_SECONDS_ENV", "not reported"))}',
+              '',
+              '## Audio/video verification',
+              f'- Resolution: {data.get("resolution", "PREVIEW_GATE: no master MP4")}',
+              f'- FPS: {data.get("fps", "24 target; preview stills are not video")}',
+              f'- Duration: {data.get("duration_seconds", "not applicable to preview stills")}',
+              f'- Output size (MB): {data.get("output_size_mb", "not applicable")}',
+              f'- BGM bass-drop timestamp: {data.get("bass_drop_seconds", "not reported")}',
+              f'- Beat timestamps (s): {data.get("beat_timestamps_seconds", [])}',
+              f'- GoFile download: {data.get("gofile_download_url", "not available")}',
+              '',
+              '## Errors and diagnostics',
+              f'- Telemetry error: {data.get("error", data.get("note", "none reported"))}',
+              f'- GitHub stage outcomes: auth={os.environ.get("AUTH_OUTCOME")}, dataset={os.environ.get("DATASET_OUTCOME")}, kernel={os.environ.get("KERNEL_OUTCOME")}, poll={os.environ.get("POLL_OUTCOME")}',
+              '',
+              '### Kaggle log tail',
+          ]
+          for log_name in ('run.log', 'kaggle-kernel-log.txt', 'kaggle-poll.log', 'kaggle-output-fetch.log'):
+              log = Path('kaggle_out') / log_name
+              lines.extend(['', f'#### {log_name}'])
+              if log.exists():
+                  lines.extend(log.read_text(encoding='utf-8', errors='replace').splitlines()[-80:])
+              else:
+                  lines.append('Not returned.')
+          Path('STATUS.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+          PY
+          STATE="$STATE" AUTH_OUTCOME="$AUTH_OUTCOME" DATASET_OUTCOME="$DATASET_OUTCOME" KERNEL_OUTCOME="$KERNEL_OUTCOME" POLL_OUTCOME="$POLL_OUTCOME" python - <<'PY'
+          import os
+          from pathlib import Path
+          p = Path('STATUS.md')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
+              f.write(p.read_text(encoding='utf-8'))
+          PY
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git pull --rebase origin main || true
+          git add STATUS.md previews 2>/dev/null || git add STATUS.md
+          git commit -m "chore: publish Devi 70mm render report [skip ci]" || true
+          git push origin HEAD:main
+          if [[ "$STATE" == 'ERROR' ]]; then exit 1; fi
