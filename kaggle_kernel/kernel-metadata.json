@@ -1,0 +1,13 @@
+{
+  "id": "vikky06/devi-70mm-4k-master",
+  "title": "devi-70mm-4k-master",
+  "code_file": "devi_70mm_pipeline.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "dataset_sources": [
+    "vikky06/devi-70mm-assets"
+  ]
+}

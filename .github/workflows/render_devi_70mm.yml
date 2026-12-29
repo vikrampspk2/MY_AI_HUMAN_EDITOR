@@ -52,6 +52,23 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Validate restored pipeline and Kaggle metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m py_compile kaggle_kernel/devi_70mm_pipeline.py
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          p = Path('kaggle_kernel/kernel-metadata.json')
+          data = json.loads(p.read_text(encoding='utf-8'))
+          assert data.get('id') == 'vikky06/devi-70mm-4k-master', data.get('id')
+          assert data.get('dataset_sources') == ['vikky06/devi-70mm-assets'], data.get('dataset_sources')
+          assert data.get('code_file') == 'devi_70mm_pipeline.py', data.get('code_file')
+          assert Path('kaggle_kernel', data['code_file']).is_file()
+          print('Pipeline syntax and exact Kaggle kernel metadata: OK')
+          PY
+
       - name: Resolve run mode
         id: mode
         shell: bash
@@ -99,6 +116,8 @@ jobs:
           slug = ''.join(c for c in os.environ['KAGGLE_USERNAME'].lower() if c.isalnum() or c == '-')
           if not slug:
               raise SystemExit('Kaggle username could not be converted to a valid slug.')
+          if slug != 'vikky06':
+              raise SystemExit(f'KAGGLE_USERNAME must resolve to vikky06, got {slug!r}.')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
               f.write(f'kaggle_user_lower={slug}\n')
           PY
