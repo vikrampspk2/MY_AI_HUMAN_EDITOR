@@ -101,7 +101,8 @@ jobs:
       - name: One-frame Cycles CPU + OIDN + Compositor smoke test
         shell: bash
         env:
-            run: |
+          DEVI_BLENDER_ENTRY: '1'
+        run: |
           set -euo pipefail
           mkdir -p /tmp/devi70mm/smoke
           /tmp/blender/blender -b -t 4 -P scripts/devi_70mm_pipeline.py --python-exit-code 1 -- \
