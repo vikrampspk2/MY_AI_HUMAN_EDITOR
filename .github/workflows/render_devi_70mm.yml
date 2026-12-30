@@ -191,16 +191,17 @@ jobs:
           DEVI_BLENDER_ENTRY=1 /tmp/blender/blender -b -t 4 --python-exit-code 1 \
             -P scripts/devi_70mm_pipeline.py -- \
             --smoke-test \
-            --theatre-plate /tmp/devi70mm/theatre_storm.png \
+            --theatre-plate /tmp/devi70mm/theatre_foreground.png \
             --beat-grid /tmp/devi70mm/beat_grid.json \
             --font /tmp/devi70mm/Display.ttf \
             --output-dir /tmp/devi70mm/smoke \
             --mode preview_10pct --width 1280 --height 540
-          for ACT in act1 act2 act3 act4; do
-            FILE_COUNT="$(find /tmp/devi70mm/smoke -maxdepth 1 -type f -name "smoke_${ACT}_*.png" -size +0c | wc -l)"
-            test "$FILE_COUNT" -eq 1
-          done
-          echo 'BLENDER_MULTI_ACT_SMOKE_OK: Act 1, Act 2, Act 3 and Act 4 produced four non-empty frames.'
+          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py visual-audit \
+            --smoke-dir /tmp/devi70mm/smoke \
+            --output /tmp/devi70mm/job0_visual_proof.png \
+            --report /tmp/devi70mm/visual_qa_report.json
+          test -s /tmp/devi70mm/job0_visual_proof.png
+          echo 'BLENDER_VISUAL_QA_OK: six smoke frames audited; labelled proof PNG created.'
 
       - name: Publish preflight bundle for matrix jobs
         uses: actions/upload-artifact@v4
@@ -264,7 +265,7 @@ jobs:
           DEVI_BLENDER_ENTRY=1 /tmp/blender/blender -b -t 4 --python-exit-code 1 \
             -P scripts/devi_70mm_pipeline.py -- \
             --render-part \
-            --theatre-plate /tmp/devi-preflight/theatre_storm.png \
+            --theatre-plate /tmp/devi-preflight/theatre_foreground.png \
             --beat-grid /tmp/devi-preflight/beat_grid.json \
             --font /tmp/devi-preflight/Display.ttf \
             --output-dir /tmp/devi-part \
@@ -314,8 +315,8 @@ jobs:
     timeout-minutes: 120
     env:
       MODE: ${{ inputs.source_run_id != '' && 'preview_10pct' || needs.preflight.outputs.mode }}
-      TOTAL_FRAMES: ${{ inputs.source_run_id != '' && '720' || needs.preflight.outputs.frames }}
-      DURATION: ${{ inputs.source_run_id != '' && '30' || needs.preflight.outputs.duration }}
+      TOTAL_FRAMES: ${{ inputs.source_run_id != '' && '504' || needs.preflight.outputs.frames }}
+      DURATION: ${{ inputs.source_run_id != '' && '21' || needs.preflight.outputs.duration }}
       WIDTH: ${{ inputs.source_run_id != '' && '1280' || needs.preflight.outputs.width }}
       HEIGHT: ${{ inputs.source_run_id != '' && '540' || needs.preflight.outputs.height }}
       FONT_PATH: ${{ needs.preflight.outputs.font_path }}
@@ -334,6 +335,24 @@ jobs:
           python3 -m venv /tmp/venv
           /tmp/venv/bin/python -m pip install --upgrade pip
           /tmp/venv/bin/python -m pip install Pillow requests
+
+      - name: Download current-run Job 0 audio metadata, font and visual proof
+        if: ${{ inputs.source_run_id == '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: devi-preflight
+          path: /tmp/devi-preflight
+
+      - name: Download reused-run Job 0 bundle
+        if: ${{ inputs.source_run_id != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/devi-preflight
+          gh run download "$SOURCE_RUN_ID" --repo "$GITHUB_REPOSITORY" --name devi-preflight --dir /tmp/devi-preflight
 
       - name: Download Run #12 frames without rendering
         if: ${{ inputs.source_run_id != '' }}
@@ -357,55 +376,95 @@ jobs:
           merge-multiple: true
           path: /tmp/devi-assembled
 
-      - name: Verify all frames, build contact sheet, encode and QA MP4
+      - name: Verify 504 frames, build contact sheet and parallel clean/watermarked encodes
         shell: bash
         env:
           AUDIO_PATH: ${{ github.workspace }}/DC - Namaste BGM Ringtone [ Download Link 👇].mp3
         run: |
           set -euo pipefail
+          test "$TOTAL_FRAMES" -eq 504
+          awk -v d="$DURATION" 'BEGIN { exit !(d >= 20.999 && d <= 21.001) }'
           /tmp/venv/bin/python - "$TOTAL_FRAMES" <<'PY'
           import sys
           from pathlib import Path
           from PIL import Image
-
           total = int(sys.argv[1])
           folder = Path('/tmp/devi-assembled')
           frames = sorted(folder.glob('frame_*.png'))
           expected = [folder / f'frame_{frame:04d}.png' for frame in range(1, total + 1)]
-          if [path.name for path in frames] != [path.name for path in expected]:
-              raise SystemExit(f'Frame sequence is not contiguous: expected {total}, found {len(frames)}')
+          if [p.name for p in frames] != [p.name for p in expected]:
+              raise SystemExit(f'Frame sequence not contiguous: expected {total}, found {len(frames)}')
           for path in expected:
               if not path.is_file() or path.stat().st_size == 0:
-                  raise SystemExit(f'Missing or zero-byte frame: {path}')
+                  raise SystemExit(f'Missing/empty rendered frame: {path}')
               with Image.open(path) as image:
                   image.verify()
           print(f'ASSEMBLY_PNG_QA_OK frames={len(expected)} first=0001 last={total:04d}')
           PY
           FRAME_COUNT="$(find /tmp/devi-assembled -maxdepth 1 -type f -name 'frame_*.png' | wc -l)"
           test "$FRAME_COUNT" -eq "$TOTAL_FRAMES"
+          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py contact-sheet \
+            --frames-dir /tmp/devi-assembled \
+            --total-frames "$TOTAL_FRAMES" \
+            --output /tmp/devi-assembled/devi_70mm_contact_sheet.jpg
+          AUDIO_START="$(/tmp/venv/bin/python -c "import json;print(json.load(open('/tmp/devi-preflight/beat_grid.json'))['selected_audio_start_seconds'])")"
+          FONT_PATH="$(find /tmp/devi-preflight -name Display.ttf -type f -print -quit)"
+          test -n "$FONT_PATH"
+          test -s /tmp/devi-preflight/job0_visual_proof.png
+          echo "FONT_PATH=$FONT_PATH" >> "$GITHUB_ENV"
+          FADE_START=20.4
+          AUDIO_FILTER="loudnorm=I=-14:TP=-1.0:LRA=11:print_format=summary,afade=t=out:st=$FADE_START:d=0.6"
           if [[ "$MODE" == 'preview_10pct' ]]; then
-            /tmp/venv/bin/python scripts/devi_70mm_pipeline.py contact-sheet \
-              --frames-dir /tmp/devi-assembled \
-              --total-frames "$TOTAL_FRAMES" \
-              --output /tmp/devi-assembled/devi_70mm_contact_sheet.jpg
+            PRESET=veryfast; CRF=20
+            CLEAN_VIDEO=/tmp/devi_70mm_clean_preview.mp4
+            WATERMARKED_VIDEO=/tmp/devi_70mm_watermarked_preview.mp4
+            printf '%s' 'mr__vikky_07 • PREVIEW' > /tmp/devi_preview_top.txt
+            printf '%s' 'DEVI 70MM • DO NOT COPY' > /tmp/devi_preview_bottom.txt
+            TOP_FILTER="drawtext=fontfile='$FONT_PATH':textfile='/tmp/devi_preview_top.txt':fontcolor=white@0.35:fontsize=h*0.034:x='mod(t*42+w\\,w+tw)-tw':y=h*0.055:shadowcolor=black@0.55:shadowx=2:shadowy=2"
+            BOTTOM_FILTER="drawtext=fontfile='$FONT_PATH':textfile='/tmp/devi_preview_bottom.txt':fontcolor=white@0.35:fontsize=h*0.034:x='w-mod(t*38+tw\\,w+tw)':y='h-th-h*0.055':shadowcolor=black@0.55:shadowx=2:shadowy=2"
+            ffmpeg -hide_banner -y -framerate 24 -start_number 1 \
+              -i '/tmp/devi-assembled/frame_%04d.png' -ss "$AUDIO_START" -i "$AUDIO_PATH" -t 21.0 \
+              -map 0:v:0 -map 1:a:0 -vf 'format=yuv420p' \
+              -c:v libx264 -preset "$PRESET" -crf "$CRF" -r 24 -fps_mode cfr \
+              -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv \
+              -af "$AUDIO_FILTER" -c:a aac -b:a 320k -ar 48000 -ac 2 -movflags +faststart \
+              "$CLEAN_VIDEO" > /tmp/clean_encode.log 2>&1 &
+            CLEAN_PID=$!
+            ffmpeg -hide_banner -y -framerate 24 -start_number 1 \
+              -i '/tmp/devi-assembled/frame_%04d.png' -ss "$AUDIO_START" -i "$AUDIO_PATH" -t 21.0 \
+              -map 0:v:0 -map 1:a:0 \
+              -vf "$TOP_FILTER,$BOTTOM_FILTER,format=yuv420p" \
+              -c:v libx264 -preset "$PRESET" -crf "$CRF" -r 24 -fps_mode cfr \
+              -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv \
+              -af "$AUDIO_FILTER" -c:a aac -b:a 320k -ar 48000 -ac 2 -movflags +faststart \
+              "$WATERMARKED_VIDEO" > /tmp/watermarked_encode.log 2>&1 &
+            WATERMARK_PID=$!
+            set +e
+            wait "$CLEAN_PID"; CLEAN_STATUS=$?
+            wait "$WATERMARK_PID"; WATERMARK_STATUS=$?
+            set -e
+            cat /tmp/clean_encode.log
+            cat /tmp/watermarked_encode.log
+            test "$CLEAN_STATUS" -eq 0
+            test "$WATERMARK_STATUS" -eq 0
+            /tmp/venv/bin/python scripts/devi_70mm_pipeline.py qa \
+              --video "$CLEAN_VIDEO" --width "$WIDTH" --height "$HEIGHT" --duration 21 --frames 504
+            /tmp/venv/bin/python scripts/devi_70mm_pipeline.py qa \
+              --video "$WATERMARKED_VIDEO" --width "$WIDTH" --height "$HEIGHT" --duration 21 --frames 504
+            VIDEO="$CLEAN_VIDEO"
+            echo "WATERMARKED_VIDEO=$WATERMARKED_VIDEO" >> "$GITHUB_ENV"
+          else
+            PRESET=slow; CRF=12
+            VIDEO=/tmp/devi_70mm_final_4k.mp4
+            ffmpeg -hide_banner -y -framerate 24 -start_number 1 \
+              -i '/tmp/devi-assembled/frame_%04d.png' -ss "$AUDIO_START" -i "$AUDIO_PATH" -t 21.0 \
+              -map 0:v:0 -map 1:a:0 -vf 'format=yuv420p' \
+              -c:v libx264 -preset "$PRESET" -crf "$CRF" -r 24 -fps_mode cfr \
+              -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv \
+              -af "$AUDIO_FILTER" -c:a aac -b:a 320k -ar 48000 -ac 2 -movflags +faststart "$VIDEO"
+            /tmp/venv/bin/python scripts/devi_70mm_pipeline.py qa \
+              --video "$VIDEO" --width "$WIDTH" --height "$HEIGHT" --duration 21 --frames 504
           fi
-          VIDEO="/tmp/devi_70mm_$MODE.mp4"
-          if [[ "$MODE" == 'preview_10pct' ]]; then PRESET=veryfast; CRF=20; else PRESET=slow; CRF=12; fi
-          FADE_START="$(awk -v duration="$DURATION" 'BEGIN { printf "%.3f", duration - 0.85 }')"
-          ffmpeg -hide_banner -y \
-            -framerate 24 -start_number 1 \
-            -i '/tmp/devi-assembled/frame_%04d.png' \
-            -i "$AUDIO_PATH" -t "$DURATION" \
-            -map 0:v:0 -map 1:a:0 \
-            -vf 'format=yuv420p' \
-            -c:v libx264 -preset "$PRESET" -crf "$CRF" \
-            -r 24 -fps_mode cfr \
-            -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv \
-            -af "loudnorm=I=-14:TP=-1.0:LRA=11:print_format=summary,afade=t=out:st=$FADE_START:d=0.85" \
-            -c:a aac -b:a 320k -ar 48000 -ac 2 \
-            -movflags +faststart "$VIDEO"
-          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py qa \
-            --video "$VIDEO" --width "$WIDTH" --height "$HEIGHT" --duration "$DURATION" --frames "$TOTAL_FRAMES"
           echo "VIDEO=$VIDEO" >> "$GITHUB_ENV"
 
       - name: Save preview MP4 and contact sheet as GitHub Artifact FIRST
@@ -430,12 +489,30 @@ jobs:
           retention-days: 7
           compression-level: 0
 
-      - name: Upload preview or final master MP4 to GoFile (non-fatal)
+      - name: Upload clean and watermarked preview MP4s to GoFile (non-fatal)
+        if: env.MODE == 'preview_10pct'
         continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
-          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload --file "$VIDEO" --json-out /tmp/video_upload.json || echo "[WARN] GoFile MP4 upload failed; GitHub Artifact is safe."
+          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload --file /tmp/devi_70mm_clean_preview.mp4 --json-out /tmp/clean_video_upload.json || echo "[WARN] Clean preview upload failed; GitHub Artifact is safe."
+          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload --file /tmp/devi_70mm_watermarked_preview.mp4 --json-out /tmp/watermarked_video_upload.json || echo "[WARN] Watermarked preview upload failed; GitHub Artifact is safe."
+
+      - name: Upload final 4K master MP4 to GoFile (non-fatal)
+        if: env.MODE != 'preview_10pct'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload --file "$VIDEO" --json-out /tmp/video_upload.json || echo "[WARN] Final master upload failed; GitHub Artifact is safe."
+
+      - name: Upload Job 0 visual proof PNG to GoFile (non-fatal)
+        if: env.MODE == 'preview_10pct'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload --file /tmp/devi-preflight/job0_visual_proof.png --json-out /tmp/visual_proof_upload.json || echo "[WARN] Visual proof upload failed; GitHub Artifact is safe."
 
       - name: Upload 10-percent contact sheet JPG to GoFile (non-fatal)
         if: env.MODE == 'preview_10pct'

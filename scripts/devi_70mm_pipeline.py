@@ -20,9 +20,10 @@ from pathlib import Path
 from typing import Any
 
 FPS = 24
-BASE_TIMELINE_SECONDS = 20.0
-MIN_AUDIO_SECONDS = 10.0
-MAX_AUDIO_SECONDS = 30.0
+TIMELINE_SECONDS = 21.0
+BASE_TIMELINE_SECONDS = TIMELINE_SECONDS
+MIN_AUDIO_SECONDS = TIMELINE_SECONDS
+MAX_AUDIO_SECONDS = 120.0
 GOFILE_ENDPOINTS = (
     "https://upload.gofile.io/uploadfile",
     "https://upload-eu-par.gofile.io/uploadfile",
@@ -87,7 +88,7 @@ def audio_metadata(audio_path: Path) -> dict[str, Any]:
     )
     if duration < MIN_AUDIO_SECONDS:
         raise RuntimeError(
-            f"BGM duration {duration:.3f}s is below the 10.0s minimum. "
+            f"BGM duration {duration:.3f}s is below the 21.0s minimum. "
             "The timeline cannot be scaled safely."
         )
     return info
@@ -236,83 +237,70 @@ def fetch_font() -> dict[str, Any]:
 def analyse_bgm(audio_path: Path, source_info: dict[str, Any]) -> dict[str, Any]:
     import librosa
     import numpy as np
-    from scipy.signal import butter, find_peaks, sosfilt
-
-    audio, sample_rate = librosa.load(
-        str(audio_path), sr=48000, mono=True, duration=MAX_AUDIO_SECONDS
-    )
+    audio, sr = librosa.load(str(audio_path), sr=48000, mono=True)
     if audio.size == 0 or not np.isfinite(audio).all():
-        raise RuntimeError("librosa could not decode usable samples from the original BGM.")
-    decoded_duration = float(audio.size / sample_rate)
-    render_duration = min(decoded_duration, MAX_AUDIO_SECONDS)
-    if render_duration < MIN_AUDIO_SECONDS:
-        raise RuntimeError(
-            f"Decoded BGM is only {render_duration:.3f}s; minimum is {MIN_AUDIO_SECONDS:.1f}s."
-        )
-    total_frames = round(render_duration * FPS)
-    render_duration = total_frames / FPS
-
-    onset_strength = librosa.onset.onset_strength(y=audio, sr=sample_rate, hop_length=512)
-    tempo, beat_frames = librosa.beat.beat_track(
-        onset_envelope=onset_strength, sr=sample_rate,
-        hop_length=512, units="frames",
-    )
-    beat_times = librosa.frames_to_time(
-        beat_frames, sr=sample_rate, hop_length=512
-    ).tolist()
-    beat_times = [
-        round(float(value), 5)
-        for value in beat_times
-        if 0.0 <= float(value) <= render_duration
-    ]
+        raise RuntimeError("librosa could not decode usable BGM samples.")
+    source_duration = float(audio.size / sr)
+    if source_duration < TIMELINE_SECONDS:
+        raise RuntimeError(f"BGM is {source_duration:.3f}s; a 21.0s cut is required.")
+    hop = 512
+    rms = librosa.feature.rms(y=audio, frame_length=2048, hop_length=hop)[0].astype(np.float64)
+    onset = librosa.onset.onset_strength(y=audio, sr=sr, hop_length=hop).astype(np.float64)
+    nframes = min(len(rms), len(onset))
+    rms, onset = rms[:nframes], onset[:nframes]
+    width = min(nframes, round(TIMELINE_SECONDS * sr / hop))
+    step = max(1, round(0.10 * sr / hop))
+    def windows(values):
+        cumulative = np.concatenate(([0.0], np.cumsum(values, dtype=np.float64)))
+        starts = np.arange(0, max(1, len(values) - width + 1), step, dtype=np.int64)
+        ends = np.minimum(starts + width, len(values))
+        return starts, (cumulative[ends] - cumulative[starts]) / np.maximum(1, ends - starts)
+    starts, rscore = windows(rms)
+    onset_starts, oscore = windows(onset)
+    n = min(len(starts), len(onset_starts))
+    if not n:
+        raise RuntimeError("No complete 21s energy window found.")
+    starts, rscore, oscore = starts[:n], rscore[:n], oscore[:n]
+    def norm(v):
+        lo, hi = float(v.min()), float(v.max())
+        return (v - lo) / (hi - lo) if hi - lo > 1e-12 else np.zeros_like(v)
+    scores = 0.58 * norm(rscore) + 0.42 * norm(oscore)
+    best = int(np.argmax(scores))
+    start = max(0.0, min(float(starts[best] * hop / sr), source_duration - TIMELINE_SECONDS))
+    end = start + TIMELINE_SECONDS
+    first = round(start * sr)
+    segment = audio[first:first + round(TIMELINE_SECONDS * sr)]
+    if len(segment) != round(TIMELINE_SECONDS * sr):
+        raise RuntimeError("BGM extraction did not yield an exact 21-second segment.")
+    tempo, beat_frames = librosa.beat.beat_track(y=segment, sr=sr, hop_length=hop, units="frames")
+    beat_times = librosa.frames_to_time(beat_frames, sr=sr, hop_length=hop).tolist()
+    beat_times = sorted({round(float(t), 5) for t in beat_times if 0 <= float(t) < TIMELINE_SECONDS})
     if len(beat_times) < 8:
-        detected = librosa.onset.onset_detect(
-            onset_envelope=onset_strength, sr=sample_rate,
-            hop_length=512, backtrack=False,
-        )
-        beat_times = librosa.frames_to_time(
-            detected, sr=sample_rate, hop_length=512
-        ).tolist()
-        beat_times = [
-            round(float(value), 5)
-            for value in beat_times
-            if 0.0 <= float(value) <= render_duration
-        ]
-
-    nyquist = sample_rate / 2
-    high_cutoff = min(120.0, nyquist - 1.0)
-    low_cutoff = min(28.0, high_cutoff / 2)
-    bass_sos = butter(
-        4, [low_cutoff, high_cutoff], btype="bandpass",
-        fs=sample_rate, output="sos",
-    )
-    bass_signal = sosfilt(bass_sos, audio)
-    window = int(sample_rate * 0.35)
-    step = int(sample_rate * 0.10)
-    energies = np.asarray([
-        float(np.mean(bass_signal[index:index + window] ** 2))
-        for index in range(0, max(1, len(bass_signal) - window + 1), step)
-    ])
-    peaks, _ = find_peaks(energies, distance=max(1, round(0.7 * sample_rate / step)))
-    strongest = int(peaks[np.argmax(energies[peaks])]) if peaks.size else int(np.argmax(energies))
-    bass_drop_seconds = min(render_duration, (strongest * step + window / 2) / sample_rate)
+        found = librosa.onset.onset_detect(y=segment, sr=sr, hop_length=hop, backtrack=False)
+        beat_times = sorted({round(float(t), 5) for t in librosa.frames_to_time(found, sr=sr, hop_length=hop).tolist()
+                             if 0 <= float(t) < TIMELINE_SECONDS})
+    local_rms = librosa.feature.rms(y=segment, frame_length=16384, hop_length=2400)[0]
+    drop = min(TIMELINE_SECONDS - 0.01, max(0.0, (int(np.argmax(local_rms)) if local_rms.size else 0) * 2400 / sr))
     result = {
         "source_duration_seconds": float(source_info["duration_seconds"]),
-        "decoded_duration_seconds": round(decoded_duration, 6),
-        "render_duration_seconds": round(render_duration, 6),
-        "timeline_scale": round(render_duration / BASE_TIMELINE_SECONDS, 8),
-        "total_frames": total_frames,
+        "decoded_duration_seconds": round(source_duration, 6),
+        "selected_audio_start_seconds": round(start, 5),
+        "selected_audio_end_seconds": round(end, 5),
+        "render_duration_seconds": TIMELINE_SECONDS,
+        "timeline_scale": 1.0,
+        "total_frames": 504,
         "fps": FPS,
         "tempo_bpm_estimate": round(float(np.asarray(tempo).reshape(-1)[0]), 3),
         "beat_timestamps_seconds": beat_times,
-        "bass_drop_seconds": round(float(bass_drop_seconds), 5),
-        "bass_drop_frame": round(bass_drop_seconds * FPS) + 1,
+        "bass_drop_seconds": round(drop, 5),
+        "bass_drop_frame": round(drop * FPS) + 1,
+        "window_score": round(float(scores[best]), 6),
+        "window_rms_energy": round(float(rscore[best]), 8),
+        "window_onset_energy": round(float(oscore[best]), 8),
         "audio": source_info,
+        "source_audio_untouched": True,
     }
-    print(
-        f"BGM_TIMELINE duration={render_duration:.3f}s frames={total_frames} "
-        f"beats={len(beat_times)} bass_drop={bass_drop_seconds:.3f}s"
-    )
+    print(f"BGM_21S_WINDOW start={start:.3f}s end={end:.3f}s frames=504 beats={len(beat_times)} drop={drop:.3f}s")
     return result
 
 
@@ -320,63 +308,43 @@ def create_storm_plate(source_path: Path, output_path: Path) -> dict[str, Any]:
     import cv2
     import numpy as np
     from PIL import Image, ImageOps
-
     with Image.open(source_path) as source:
-        fitted = ImageOps.fit(
-            source.convert("RGB"), (3840, 1620),
-            method=Image.Resampling.LANCZOS, centering=(0.5, 0.52),
-        )
+        fitted = ImageOps.fit(source.convert("RGB"), (3840, 1620), method=Image.Resampling.LANCZOS, centering=(0.5, 0.52))
         rgb = np.asarray(fitted, dtype=np.uint8).copy()
-
-    height, width = rgb.shape[:2]
+    h, w = rgb.shape[:2]
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-    rows = np.arange(height, dtype=np.int32)[:, None]
-    blue_sky = (
-        (hsv[:, :, 0] >= 32) & (hsv[:, :, 0] <= 145)
-        & (hsv[:, :, 1] >= 18) & (hsv[:, :, 2] >= 55)
-    )
-    pale_sky = (
-        (hsv[:, :, 1] <= 62) & (hsv[:, :, 2] >= 145)
-        & (rows < int(height * 0.38))
-    )
-    candidate = ((blue_sky | pale_sky) & (rows < int(height * 0.56))).astype(np.uint8)
-    _count, labels = cv2.connectedComponents(candidate, connectivity=8)
-    border_labels = {
-        int(value) for value in np.unique(labels[:5, :]) if int(value) != 0
-    }
-    if border_labels:
-        sky_mask = np.isin(labels, list(border_labels)).astype(np.uint8)
-    else:
-        sky_mask = np.zeros((height, width), dtype=np.uint8)
-        sky_mask[:int(height * 0.28), :] = 1
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
-    sky_mask = cv2.morphologyEx(sky_mask, cv2.MORPH_CLOSE, kernel)
-    alpha = cv2.GaussianBlur(sky_mask.astype(np.float32), (0, 0), 18.0)
-    alpha = np.clip(alpha * 0.88, 0.0, 0.88)[:, :, None]
-
-    rng = np.random.default_rng(7007)
-    cloud = cv2.resize(
-        rng.normal(0.0, 1.0, (max(2, height // 40), max(2, width // 40))).astype(np.float32),
-        (width, height), interpolation=cv2.INTER_CUBIC,
-    )
-    cloud = cv2.GaussianBlur(cloud, (0, 0), 45.0)
-    cloud = (cloud / (float(np.max(np.abs(cloud))) + 1e-6))[:, :, None]
-    vertical = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None, None]
-    storm = np.zeros_like(rgb, dtype=np.float32)
-    storm[:, :, 0] = 7.0 + 9.0 * (1.0 - vertical[:, :, 0]) + 4.0 * cloud[:, :, 0]
-    storm[:, :, 1] = 13.0 + 15.0 * (1.0 - vertical[:, :, 0]) + 5.0 * cloud[:, :, 0]
-    storm[:, :, 2] = 22.0 + 22.0 * (1.0 - vertical[:, :, 0]) + 8.0 * cloud[:, :, 0]
-    blended = rgb.astype(np.float32) * (1.0 - alpha) + storm * alpha
-    result = np.clip(blended, 0, 255).astype(np.uint8)
+    rows = np.arange(h, dtype=np.int32)[:, None]
+    sky_colour = (((hsv[:, :, 0] >= 30) & (hsv[:, :, 0] <= 150) & (hsv[:, :, 1] >= 12))
+                  | ((hsv[:, :, 1] <= 92) & (hsv[:, :, 2] >= 142)))
+    candidate = (sky_colour & (rows < int(h * 0.58))).astype(np.uint8)
+    count, labels = cv2.connectedComponents(candidate, connectivity=8)
+    border = {int(v) for v in np.unique(labels[:8, :]) if 0 < int(v) < count}
+    sky = np.isin(labels, list(border)).astype(np.uint8) if border else np.pad(
+        np.ones((int(h * 0.30), w), dtype=np.uint8), ((0, h-int(h*0.30)), (0, 0)))
+    sky = cv2.morphologyEx(sky, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)))
+    sky[int(h * 0.60):, :] = 0
+    alpha = np.clip(1.0 - cv2.GaussianBlur(sky.astype(np.float32), (0, 0), 2.6), 0.0, 1.0)
+    foreground = np.dstack((rgb, np.round(alpha * 255).astype(np.uint8)))
+    rng = np.random.default_rng(70070)
+    broad = cv2.resize(rng.normal(size=(max(2,h//64),max(2,w//64))).astype(np.float32),(w,h),interpolation=cv2.INTER_CUBIC)
+    detail = cv2.resize(rng.normal(size=(max(2,h//22),max(2,w//22))).astype(np.float32),(w,h),interpolation=cv2.INTER_CUBIC)
+    clouds = cv2.GaussianBlur(broad * 0.78 + detail * 0.22, (0, 0), 17.0)
+    clouds /= float(np.std(clouds)) * 2.8 + 1e-6
+    vertical = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+    light = np.clip(0.5 + clouds * 0.30, 0.0, 1.0)
+    storm = np.empty((h, w, 3), dtype=np.uint8)
+    storm[:,:,0] = np.clip(5 + 14*light + 4*vertical, 0, 255).astype(np.uint8)
+    storm[:,:,1] = np.clip(10 + 24*light + 7*vertical, 0, 255).astype(np.uint8)
+    storm[:,:,2] = np.clip(19 + 36*light + 12*vertical, 0, 255).astype(np.uint8)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(result, mode="RGB").save(output_path, format="PNG", optimize=True)
-    report = {
-        "path": str(output_path), "width": width, "height": height,
-        "sky_mask_fraction": round(float(sky_mask.mean()), 5),
-        "method": "cover-crop to 64:27, top-connected sky mask, feathered storm overlay",
-    }
-    print(f"THEATRE_STORM_PLATE {json.dumps(report)}")
-    return report
+    storm_path = output_path.with_name("theatre_storm.png")
+    Image.fromarray(foreground, mode="RGBA").save(output_path, format="PNG", optimize=True)
+    Image.fromarray(storm, mode="RGB").save(storm_path, format="PNG", optimize=True)
+    result = {"foreground_path":str(output_path),"storm_backdrop_path":str(storm_path),
+              "width":w,"height":h,"sky_mask_fraction":round(float(sky.mean()),5),
+              "method":"top-connected sky alpha cutout with feathered roofline and independent storm-cloud plate"}
+    print(f"THEATRE_SKY_ALPHA_CUTOUT {json.dumps(result)}")
+    return result
 
 
 def prepare(args: argparse.Namespace) -> None:
@@ -385,7 +353,7 @@ def prepare(args: argparse.Namespace) -> None:
     image_info = verify_image(Path(args.image))
     audio_info = audio_metadata(Path(args.audio))
     score = analyse_bgm(Path(args.audio), audio_info)
-    plate_info = create_storm_plate(Path(args.image), output_dir / "theatre_storm.png")
+    plate_info = create_storm_plate(Path(args.image), output_dir / "theatre_foreground.png")
     font_info = fetch_font()
     score["font_glyphs"] = font_info["glyphs"]
     score["location_title"] = (
@@ -544,6 +512,100 @@ def qa_video(args: argparse.Namespace) -> None:
         raise RuntimeError(f"FFprobe QA failed: {failed}")
 
 
+def visual_audit(args: argparse.Namespace) -> None:
+    import cv2
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
+
+    specs = [
+        ("WELCOME macro", "smoke_welcome_*.png", True, True),
+        ("TO macro", "smoke_to_*.png", True, True),
+        ("DEVI macro", "smoke_devi_macro_*.png", True, True),
+        ("DEVI / 70MM / RTC", "smoke_lockup_*.png", True, False),
+        ("Storm + lightning theatre", "smoke_storm_*.png", False, False),
+        ("mr__vikky_07 outro", "smoke_outro_*.png", True, False),
+    ]
+    reports, proof = [], []
+    for label, pattern, black_required, macro in specs:
+        images = sorted(Path(args.smoke_dir).glob(pattern))
+        if len(images) != 1:
+            raise RuntimeError(f"Visual QA expected one {label} image; found {len(images)}.")
+        path = images[0]
+        with Image.open(path) as im:
+            rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+        h, w = gray.shape
+        ch, cw = max(2, h // 24), max(2, w // 24)
+        corners = np.concatenate((
+            gray[:ch, :cw].ravel(), gray[:ch, -cw:].ravel(),
+            gray[-ch:, :cw].ravel(), gray[-ch:, -cw:].ravel(),
+        ))
+        corner_mean = float(corners.mean())
+        clipped = float(np.mean(gray >= 250) * 100.0)
+        sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        metallic = (gray > 70) & (hsv[:, :, 1] < 105)
+        _, xs = np.where(metallic)
+        bbox_width = float((xs.max() - xs.min() + 1) / w) if xs.size else 0.0
+        checks = {
+            "black_corner_mean_lt_12": (not black_required) or corner_mean < 12.0,
+            "clipped_pixels_lt_12pct": clipped < 12.0,
+            "laplacian_edge_sharpness": sharpness > 1.0,
+            "macro_width_over_52pct": (not macro) or bbox_width >= 0.52,
+        }
+        if label == "Storm + lightning theatre":
+            sky = gray[int(h * 0.05):int(h * 0.48), :]
+            building = gray[int(h * 0.48):, :]
+            sky_std = float(sky.std())
+            building_fraction = float(np.mean(building > 38))
+            lightning_pixels = int(np.sum(sky > 205))
+            checks["storm_sky_luminance_variation"] = sky_std > 4.0
+            checks["theatre_building_visible"] = building_fraction > 0.012
+            checks["lightning_visible"] = lightning_pixels >= 2
+        else:
+            sky_std = building_fraction = lightning_pixels = None
+        report = {
+            "label": label, "image": str(path),
+            "corner_mean": round(corner_mean, 3),
+            "clipped_percent": round(clipped, 4),
+            "laplacian_variance": round(sharpness, 3),
+            "metal_bbox_width_fraction": round(bbox_width, 4),
+            "storm_sky_std": round(sky_std, 3) if sky_std is not None else None,
+            "building_bright_fraction": round(building_fraction, 4) if building_fraction is not None else None,
+            "lightning_bright_pixels": lightning_pixels,
+            "checks": checks,
+        }
+        reports.append(report)
+        proof.append((label, Image.fromarray(rgb, mode="RGB")))
+        print(f"VISUAL_QA_FRAME {json.dumps(report)}", flush=True)
+
+    failures = [f"{item['label']}:{key}" for item in reports
+                for key, passed in item["checks"].items() if not passed]
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    tile_w, tile_h, label_h = 640, 270, 42
+    sheet = Image.new("RGB", (tile_w * 3, (tile_h + label_h) * 2), (0, 0, 0))
+    draw = ImageDraw.Draw(sheet)
+    try:
+        font = ImageFont.truetype("/tmp/fonts/Display.ttf", 22)
+    except OSError:
+        font = ImageFont.load_default()
+    for index, (label, image) in enumerate(proof):
+        thumb = image.copy()
+        thumb.thumbnail((tile_w, tile_h), Image.Resampling.LANCZOS)
+        x, y = (index % 3) * tile_w, (index // 3) * (tile_h + label_h)
+        sheet.paste(thumb, (x + (tile_w - thumb.width) // 2, y + (tile_h - thumb.height) // 2))
+        draw.text((x + 12, y + tile_h + 8), label, fill=(238, 242, 248), font=font)
+    sheet.save(output, format="PNG", optimize=True)
+    Path(args.report).write_text(
+        json.dumps({"passed": not failures, "failures": failures, "frames": reports}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print(f"JOB0_VISUAL_PROOF_OK path={output} bytes={output.stat().st_size}", flush=True)
+    if failures:
+        raise RuntimeError(f"Job 0 visual QA failed: {failures}")
+
+
 def append_live_summary(percentage: int, frame: int, url: str, part: int) -> None:
     print(f"[PART {part}/16] {percentage}% MILESTONE frame={frame} GOFILE={url}", flush=True)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -579,6 +641,11 @@ def host_main() -> None:
     item.add_argument("--duration", required=True, type=float)
     item.add_argument("--frames", required=True, type=int)
     item.set_defaults(func=qa_video)
+    item = commands.add_parser("visual-audit")
+    item.add_argument("--smoke-dir", required=True)
+    item.add_argument("--output", required=True)
+    item.add_argument("--report", required=True)
+    item.set_defaults(func=visual_audit)
     parsed = parser.parse_args()
     parsed.func(parsed)
 
@@ -661,7 +728,7 @@ def blender_main() -> None:
     scene.render.film_transparent = False
     scene.render.use_file_extension = True
     scene.render.use_motion_blur = True
-    scene.render.motion_blur_shutter = 0.6
+    scene.render.motion_blur_shutter = 0.45
     scene.render.motion_blur_position = "CENTER"
     scene.view_settings.view_transform = "AgX"
     scene.view_settings.exposure = 0.0
@@ -688,225 +755,72 @@ def blender_main() -> None:
     def point_at(obj: Any, target: Vector) -> None:
         obj.rotation_euler = (target - obj.location).to_track_quat("-Z", "Y").to_euler()
 
-    def add_area_light(
-        name: str,
-        location: tuple[float, float, float],
-        color: tuple[float, float, float],
-        energy: float,
-        size: float,
-        thickness: float,
-    ) -> Any:
-        light_data = bpy.data.lights.new(name, type="AREA")
-        light_data.energy = energy
-        light_data.color = color
-        light_data.shape = "RECTANGLE"
-        light_data.size = size
-        light_data.size_y = thickness
-        light_obj = bpy.data.objects.new(name, light_data)
-        bpy.context.collection.objects.link(light_obj)
-        light_obj.location = location
-        point_at(light_obj, Vector((0.0, 0.0, 0.0)))
-        return light_obj
-
-    add_area_light("Overhead | Silver Strip", (-2.0, -7.0, 7.0), (0.74, 0.86, 1.0), 5400.0, 13.0, 0.65)
-    add_area_light("Left | Cyan Rim Strip", (-8.0, -5.0, 1.0), (0.10, 0.62, 1.0), 3800.0, 11.0, 0.55)
-    add_area_light("Right | Chrome Strip", (8.0, -6.0, 2.0), (0.74, 0.88, 1.0), 4700.0, 11.0, 0.60)
-    add_area_light("Low | Blue Recoil Strip", (0.0, -4.0, -6.0), (0.16, 0.42, 0.95), 2400.0, 10.0, 0.45)
-
-    def chrome_material(name: str) -> Any:
-        material = bpy.data.materials.new(name)
-        material.use_nodes = True
-        nodes, links = material.node_tree.nodes, material.node_tree.links
-        nodes.clear()
-        output = nodes.new("ShaderNodeOutputMaterial")
-        shader = nodes.new("ShaderNodeBsdfPrincipled")
-        shader.inputs["Base Color"].default_value = (0.36, 0.48, 0.60, 1.0)
-        shader.inputs["Metallic"].default_value = 1.0
-        shader.inputs["Roughness"].default_value = 0.19
-        anisotropy = shader.inputs.get("Anisotropic IOR Level")
-        if anisotropy is None:
-            anisotropy = shader.inputs.get("Anisotropic")
-        if anisotropy is not None:
-            anisotropy.default_value = 0.82
-        coat = shader.inputs.get("Coat Weight")
-        if coat is None:
-            raise RuntimeError("Blender 4.5 Principled BSDF lacks the Coat Weight socket.")
-        coat.default_value = 0.24
-        wave = nodes.new("ShaderNodeTexWave")
-        wave.wave_type = "BANDS"
-        wave.bands_direction = "X"
-        wave.inputs["Scale"].default_value = 92.0
-        wave.inputs["Distortion"].default_value = 1.2
-        ramp = nodes.new("ShaderNodeValToRGB")
-        ramp.color_ramp.elements[0].color = (0.13, 0.13, 0.13, 1.0)
-        ramp.color_ramp.elements[1].color = (0.29, 0.29, 0.29, 1.0)
-        noise = nodes.new("ShaderNodeTexNoise")
-        noise.inputs["Scale"].default_value = 185.0
-        noise.inputs["Detail"].default_value = 2.0
-        bump = nodes.new("ShaderNodeBump")
-        bump.inputs["Strength"].default_value = 0.16
-        bump.inputs["Distance"].default_value = 0.008
-        links.new(wave.outputs["Fac"], ramp.inputs["Fac"])
-        links.new(ramp.outputs["Color"], shader.inputs["Roughness"])
-        links.new(noise.outputs["Fac"], bump.inputs["Height"])
-        links.new(bump.outputs["Normal"], shader.inputs["Normal"])
-        links.new(shader.outputs["BSDF"], output.inputs["Surface"])
-        return material
-
-    chrome = chrome_material("Brushed Titanium | Anisotropic Chrome")
-    silver = chrome_material("Cold Silver | Subtitle")
-    font_glyphs = score.get("font_glyphs", {})
-    if not font_glyphs.get("underscore", False):
-        raise RuntimeError("Selected display font lacks U+005F underscore; refusing to render creator credit.")
-    font = bpy.data.fonts.load(args.font)
-    location_title = score.get("location_title", "RTC X ROADS • HYDERABAD")
-
-    def animate_transform(
-        obj: Any,
-        frame: int,
-        location: tuple[float, float, float],
-        scale: float,
-        rotation_z: float = 0.0,
-    ) -> None:
+    def add_area_light(name: str, location: tuple[float, float, float],
+                       color: tuple[float, float, float], energy: float,
+                       size: float, thickness: float) -> Any:
+        data = bpy.data.lights.new(name, type="AREA")
+        data.energy, data.color, data.shape = energy, color, "RECTANGLE"
+        data.size, data.size_y = size, thickness
+        obj = bpy.data.objects.new(name, data)
+        bpy.context.collection.objects.link(obj)
         obj.location = location
-        obj.scale = (scale, scale, scale)
-        obj.rotation_euler = (math.radians(90.0), 0.0, rotation_z)
+        point_at(obj, Vector((0.0, 0.0, 0.0)))
+        return obj
+
+    def key_visibility(obj: Any, intervals: list[tuple[int, int]]) -> None:
+        keys: dict[int, bool] = {1: True}
+        for first, last in sorted(intervals):
+            first, last = max(1, min(total_frames, first)), max(1, min(total_frames, last))
+            keys[max(1, first - 1)] = True
+            keys[first] = False
+            keys[last] = False
+            if last < total_frames:
+                keys[last + 1] = True
+        old = edit_preferences.keyframe_new_interpolation_type
+        edit_preferences.keyframe_new_interpolation_type = "CONSTANT"
+        obj.hide_render = obj.hide_viewport = True
+        for frame, hidden in sorted(keys.items()):
+            obj.hide_render = obj.hide_viewport = hidden
+            obj.keyframe_insert(data_path="hide_render", frame=frame)
+            obj.keyframe_insert(data_path="hide_viewport", frame=frame)
+        edit_preferences.keyframe_new_interpolation_type = old
+
+    def key_transform(obj: Any, frame: int, location: tuple[float, float, float],
+                      scale: float = 1.0) -> None:
+        obj.location, obj.scale = location, (scale, scale, scale)
+        obj.rotation_euler = (math.radians(90), 0.0, math.radians(-8))
         obj.keyframe_insert(data_path="location", frame=frame)
         obj.keyframe_insert(data_path="scale", frame=frame)
         obj.keyframe_insert(data_path="rotation_euler", frame=frame)
 
-    def add_text(body: str, name: str, size: float, material: Any, z: float = 0.0) -> Any:
+    def camera_pose(frame: int, x: float, width: float, y: float = -22.0) -> None:
+        camera.location = (x, y, 0.0)
+        camera.keyframe_insert(data_path="location", frame=frame)
+        camera_data.ortho_scale = width
+        camera_data.keyframe_insert(data_path="ortho_scale", frame=frame)
+
+    def add_text(body: str, name: str, size: float, material: Any,
+                 location: tuple[float, float, float] = (0.0, -2.0, 0.0)) -> Any:
         curve = bpy.data.curves.new(name, type="FONT")
-        curve.body = body
-        curve.font = font
-        curve.size = size
-        curve.extrude = 0.34
-        curve.bevel_depth = 0.028
-        curve.bevel_resolution = 6
-        curve.resolution_u = 16
-        curve.align_x = "CENTER"
-        curve.space_character = 1.08
-        curve.shear = 0.12
+        curve.body, curve.font, curve.size = body, font, size
+        curve.extrude, curve.bevel_depth, curve.bevel_resolution = 0.28, 0.035, 6
+        curve.resolution_u, curve.align_x = 24, "CENTER"
+        curve.space_character, curve.shear = 1.06, 0.10
         curve.materials.append(material)
         obj = bpy.data.objects.new(name, curve)
         bpy.context.collection.objects.link(obj)
-        obj.location = (0.0, -2.0, z)
-        obj.rotation_euler = (math.radians(90.0), 0.0, 0.0)
+        obj.location = location
+        obj.rotation_euler = (math.radians(90), 0.0, math.radians(-8))
         return obj
 
-    def nearest_beat(base_seconds: float) -> int:
-        target_seconds = (base_seconds / BASE_TIMELINE_SECONDS) * duration
-        target_frame = round(target_seconds * FPS) + 1
-        beat_frames = [
-            max(1, min(total_frames, round(value * FPS) + 1))
-            for value in score.get("beat_timestamps_seconds", [])
-        ]
-        if not beat_frames:
-            return max(1, min(total_frames, target_frame))
-        return min(beat_frames, key=lambda frame: abs(frame - target_frame))
+    def nearest_beat(seconds: float) -> int:
+        target = max(0.0, min(TIMELINE_SECONDS, float(seconds))) * FPS + 1
+        frames = [round(float(t) * FPS) + 1 for t in score.get("beat_timestamps_seconds", [])]
+        return min(frames, key=lambda v: abs(v - target)) if frames else round(target)
 
-    def add_title(
-        body: str,
-        name: str,
-        size: float,
-        material: Any,
-        base_start: float,
-        base_end: float,
-        start_x: float,
-        end_x: float,
-        z: float,
-        macro_scale: float = 2.6,
-        settled_scale: float = 1.0,
-        slam_frame: int | None = None,
-    ) -> Any:
-        start = nearest_beat(base_start)
-        end = nearest_beat(base_end)
-        if end <= start + 10:
-            end = min(total_frames, start + 18)
-        obj = add_text(body, name, size, material, z)
-        hidden = 0.001
-        animate_transform(obj, max(1, start - 10), (start_x, -2.0, z), hidden, math.radians(-9.0))
-        animate_transform(obj, start, (start_x, -2.0, z), macro_scale, math.radians(-9.0))
-        settle_frame = min(end - 4, start + 14)
-        animate_transform(obj, settle_frame, (end_x, -2.0, z), settled_scale, 0.0)
-        if slam_frame is not None and start + 4 < settle_frame:
-            impact = max(start + 2, min(settle_frame - 2, slam_frame))
-            animate_transform(obj, max(start + 2, impact - 2), (end_x, -2.0, z), settled_scale, 0.0)
-            animate_transform(
-                obj, impact, (end_x, -2.0, z - 0.10),
-                settled_scale * 1.06, math.radians(1.5),
-            )
-            animate_transform(obj, min(end - 3, impact + 4), (end_x, -2.0, z), settled_scale, 0.0)
-        animate_transform(obj, max(settle_frame + 1, end - 7), (end_x, -2.0, z), settled_scale, 0.0)
-        animate_transform(obj, end, (end_x + 0.7, -2.0, z), hidden, math.radians(6.0))
-        return obj
-
-    bass_drop = float(score.get("bass_drop_seconds", duration * 0.28))
-    bass_drop_frame = nearest_beat((bass_drop / duration) * BASE_TIMELINE_SECONDS)
-    add_title(
-        "WELCOME TO", "ACT 1 | WELCOME TO", 2.65, chrome,
-        0.0, 3.8, -5.2, 0.0, 0.65, 2.75, 1.0,
-    )
-    add_title(
-        "DEVI", "ACT 2 | DEVI", 3.35, chrome,
-        3.5, 7.3, -5.4, 0.0, 0.85, 3.0, 1.04,
-    )
-    add_title(
-        "70", "ACT 2 | 70", 4.0, chrome,
-        4.9, 8.5, 4.5, 0.0, -0.10, 2.8, 1.04, bass_drop_frame,
-    )
-    add_title(
-        "MM", "ACT 2 | MM", 3.7, chrome,
-        6.6, 9.4, -4.5, 0.0, -0.95, 2.7, 1.0, nearest_beat(7.6),
-    )
-    add_title(
-        "WELCOME TO DEVI 70MM", "ACT 2 | WELCOME TO DEVI 70MM",
-        1.05, chrome, 7.8, 10.15, -0.6, 0.0, 0.28, 1.7, 0.95,
-    )
-    add_title(
-        location_title, "ACT 2 | RTC X ROADS",
-        0.72, silver, 8.0, 10.4, 0.0, 0.0, -1.45, 1.25, 1.0,
-    )
-
-    theatre_image = bpy.data.images.load(args.theatre_plate, check_existing=False)
-    theatre_material = bpy.data.materials.new("ACT 3 | Devi Theatre Storm Plate")
-    theatre_material.use_nodes = True
-    theatre_nodes = theatre_material.node_tree.nodes
-    theatre_links = theatre_material.node_tree.links
-    bsdf = theatre_nodes.get("Principled BSDF")
-    texture = theatre_nodes.new("ShaderNodeTexImage")
-    texture.image = theatre_image
-    coordinates = theatre_nodes.new("ShaderNodeTexCoord")
-    theatre_links.new(coordinates.outputs["UV"], texture.inputs["Vector"])
-    theatre_links.new(texture.outputs["Color"], bsdf.inputs["Base Color"])
-    bsdf.inputs["Emission Color"].default_value = (0.0, 0.0, 0.0, 1.0)
-    theatre_links.new(texture.outputs["Color"], bsdf.inputs["Emission Color"])
-    bsdf.inputs["Emission Strength"].default_value = 0.15
-    bsdf.inputs["Roughness"].default_value = 0.92
-
-    plate_mesh = bpy.data.meshes.new("21:9 Devi Theatre Photo Plane")
-    plate_mesh.from_pydata(
-        [(-9.0, 3.2, -3.8), (9.0, 3.2, -3.8), (9.0, 3.2, 3.8), (-9.0, 3.2, 3.8)],
-        [], [(0, 1, 2, 3)],
-    )
-    uv = plate_mesh.uv_layers.new(name="UVMap")
-    uv_coords = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
-    for loop in plate_mesh.loops:
-        uv.data[loop.index].uv = uv_coords[loop.vertex_index]
-    plate = bpy.data.objects.new("ACT 3 | Exact Devi Theatre Photo", plate_mesh)
-    bpy.context.collection.objects.link(plate)
-    plate_mesh.materials.append(theatre_material)
-    act3_start = nearest_beat(10.7)
-    creator_start = nearest_beat(16.6)
-    for frame, scale in (
-        (1, 0.001),
-        (act3_start, 1.0),
-        (min(total_frames, act3_start + round(2.8 * duration / BASE_TIMELINE_SECONDS * FPS)), 1.055),
-        (max(act3_start + 1, creator_start - 3), 1.055),
-        (creator_start, 0.001),
-    ):
-        plate.scale = (scale, scale, scale)
-        plate.keyframe_insert(data_path="scale", frame=frame)
+    def beats_between(first: float, last: float) -> list[int]:
+        return sorted({round(float(t) * FPS) + 1 for t in score.get("beat_timestamps_seconds", [])
+                       if first <= float(t) <= last})
 
     def emission_material(name: str, color: tuple[float, float, float, float], strength: float) -> Any:
         material = bpy.data.materials.new(name)
@@ -919,129 +833,279 @@ def blender_main() -> None:
         material.node_tree.links.new(emission.outputs["Emission"], output.inputs["Surface"])
         return material
 
-    bolt_material = emission_material(
-        "ACT 2-3 | White Cyan Electric Plasma", (0.62, 0.88, 1.0, 1.0), 22.0
-    )
-
-    def add_bolt(name: str, points: list[tuple[float, float, float]]) -> Any:
+    def add_bolt(name: str, points: list[tuple[float, float, float]], material: Any,
+                 depth: float, y: float) -> Any:
         curve = bpy.data.curves.new(name, type="CURVE")
-        curve.dimensions = "3D"
-        curve.resolution_u = 2
-        curve.bevel_depth = 0.026
-        curve.bevel_resolution = 4
+        curve.dimensions, curve.resolution_u = "3D", 2
+        curve.bevel_depth, curve.bevel_resolution = depth, 3
         spline = curve.splines.new("POLY")
         spline.points.add(len(points) - 1)
-        for point, coordinate in zip(spline.points, points):
-            point.co = (*coordinate, 1.0)
-        curve.materials.append(bolt_material)
+        for point, position in zip(spline.points, points):
+            point.co = (*position, 1.0)
+        curve.materials.append(material)
         obj = bpy.data.objects.new(name, curve)
         bpy.context.collection.objects.link(obj)
-        obj.location.y = -1.4
-        lightning_frame = nearest_beat(11.7)
-        for frame, scale in (
-            (max(1, lightning_frame - 4), 0.001),
-            (lightning_frame, 1.0),
-            (min(total_frames, lightning_frame + 3), 1.0),
-            (min(total_frames, lightning_frame + 8), 0.001),
-        ):
-            obj.scale = (scale, scale, scale)
-            obj.keyframe_insert(data_path="scale", frame=frame)
+        obj.location.y = y
         return obj
 
-    rng = random.Random(70070)
-    main_points = []
-    for index in range(17):
-        x_pos = -7.0 + index * 0.88
-        z_pos = 3.15 - (index / 16.0) * 2.2 + rng.uniform(-0.32, 0.32)
-        main_points.append((x_pos, -1.45, z_pos))
-    add_bolt("ACT 2-3 | Main Branching Lightning", main_points)
-    for branch_index in (4, 8, 12):
-        origin = main_points[branch_index]
-        direction = -1.0 if branch_index % 2 else 1.0
-        branch_points = [origin]
-        for segment in range(1, 6):
-            branch_points.append((
-                origin[0] + direction * segment * 0.34 + rng.uniform(-0.08, 0.08),
-                -1.4,
-                origin[2] - segment * 0.31 + rng.uniform(-0.08, 0.08),
-            ))
-        add_bolt(f"ACT 2-3 | Lightning Branch {branch_index}", branch_points)
+    def add_image_plane(name: str, path: Path, y: float, has_alpha: bool) -> Any:
+        image = bpy.data.images.load(str(path), check_existing=False)
+        material = bpy.data.materials.new(name + " | Image")
+        material.use_nodes = True
+        nodes, links = material.node_tree.nodes, material.node_tree.links
+        nodes.clear()
+        output = nodes.new("ShaderNodeOutputMaterial")
+        texture = nodes.new("ShaderNodeTexImage")
+        texture.image = image
+        uv = nodes.new("ShaderNodeTexCoord")
+        links.new(uv.outputs["UV"], texture.inputs["Vector"])
+        if has_alpha:
+            surface = nodes.new("ShaderNodeBsdfPrincipled")
+            surface.inputs["Roughness"].default_value = 1.0
+            surface.inputs["Emission Strength"].default_value = 0.45
+            links.new(texture.outputs["Color"], surface.inputs["Base Color"])
+            links.new(texture.outputs["Color"], surface.inputs["Emission Color"])
+            transparent = nodes.new("ShaderNodeBsdfTransparent")
+            mix = nodes.new("ShaderNodeMixShader")
+            links.new(texture.outputs["Alpha"], mix.inputs[0])
+            links.new(transparent.outputs["BSDF"], mix.inputs[1])
+            links.new(surface.outputs["BSDF"], mix.inputs[2])
+            links.new(mix.outputs["Shader"], output.inputs["Surface"])
+        else:
+            emission = nodes.new("ShaderNodeEmission")
+            emission.inputs["Strength"].default_value = 1.0
+            links.new(texture.outputs["Color"], emission.inputs["Color"])
+            links.new(emission.outputs["Emission"], output.inputs["Surface"])
+        mesh = bpy.data.meshes.new(name + " | Plane")
+        mesh.from_pydata([(-9, 0, -3.8), (9, 0, -3.8), (9, 0, 3.8), (-9, 0, 3.8)], [], [(0, 1, 2, 3)])
+        uv_layer = mesh.uv_layers.new(name="UVMap")
+        coordinates = [(0, 0), (1, 0), (1, 1), (0, 1)]
+        for loop in mesh.loops:
+            uv_layer.data[loop.index].uv = coordinates[loop.vertex_index]
+        mesh.materials.append(material)
+        obj = bpy.data.objects.new(name, mesh)
+        bpy.context.collection.objects.link(obj)
+        obj.location.y = y
+        return obj
 
-    flash = add_area_light(
-        "ACT 3 | Beat-Synced Facade Lightning",
-        (0.0, -2.0, 4.5), (0.40, 0.78, 1.0), 0.0, 15.0, 7.0,
-    )
-    for base_second in (11.7, 13.2, 14.8, 15.8):
-        frame = nearest_beat(base_second)
-        for key_frame, power in (
-            (max(1, frame - 2), 0.0),
-            (frame, 6200.0),
-            (min(total_frames, frame + 2), 0.0),
-        ):
-            flash.data.energy = power
-            flash.data.keyframe_insert(data_path="energy", frame=key_frame)
+    def key_light(light: Any, hits: list[int], energy: float) -> None:
+        for hit in hits:
+            for frame, value in ((max(1, hit - 1), 0.0), (hit, energy), (min(total_frames, hit + 2), 0.0)):
+                light.data.energy = value
+                light.data.keyframe_insert(data_path="energy", frame=frame)
 
-    ember_material = emission_material(
-        "ACT 3 | Directional Amber Embers", (1.0, 0.22, 0.035, 1.0), 2.2
-    )
-    for index in range(18):
-        x_pos = rng.uniform(-8.0, 8.0)
-        z_pos = rng.uniform(-3.0, 3.0)
-        length = rng.uniform(0.10, 0.28)
-        spark_curve = bpy.data.curves.new(f"Directional Ember {index + 1:02d}", type="CURVE")
-        spark_curve.dimensions = "3D"
-        spark_curve.bevel_depth = 0.009
-        spark_curve.bevel_resolution = 2
-        spline = spark_curve.splines.new("POLY")
-        spline.points.add(1)
-        spline.points[0].co = (0.0, 0.0, 0.0, 1.0)
-        spline.points[1].co = (0.0, 0.0, length, 1.0)
-        spark_curve.materials.append(ember_material)
-        spark = bpy.data.objects.new(f"Directional Ember {index + 1:02d}", spark_curve)
-        bpy.context.collection.objects.link(spark)
-        spark.location = (x_pos, -1.8, z_pos)
-        spark.keyframe_insert(data_path="location", frame=nearest_beat(8.8))
-        spark.location.x += rng.uniform(0.6, 1.6)
-        spark.location.z += rng.uniform(0.2, 0.8)
-        spark.keyframe_insert(data_path="location", frame=nearest_beat(10.1))
-        spark.scale = (0.001, 0.001, 0.001)
-        spark.keyframe_insert(data_path="scale", frame=1)
-        spark.scale = (1.0, 1.0, 1.0)
-        spark.keyframe_insert(data_path="scale", frame=nearest_beat(8.8))
-        spark.scale = (0.001, 0.001, 0.001)
-        spark.keyframe_insert(data_path="scale", frame=creator_start)
+    def object_width(obj: Any) -> float:
+        bpy.context.view_layer.update()
+        return max(0.01, float(obj.dimensions.x))
 
-    add_title(
-        "mr__vikky_07", "ACT 4 | CREATOR CREDIT mr__vikky_07",
-        1.75, chrome, 16.6, 20.0, 0.0, 0.0, 0.0, 2.2, 1.0,
-    )
+    # Silver-white strip reflections, dark negative fill.
+    add_area_light("STUDIO | Silver Key", (-2, -7.5, 6.4), (0.88, 0.91, 1.0), 5200, 12, 0.48)
+    add_area_light("STUDIO | Upper Rim", (0, -6, 7.4), (1, 1, 1), 3600, 14, 0.22)
+    add_area_light("STUDIO | Lower Rim", (0, -5.5, -6.8), (0.82, 0.87, 0.95), 2900, 13, 0.20)
+    add_area_light("STUDIO | Right Strip", (8, -7, 1.5), (0.94, 0.97, 1), 3300, 9, 0.30)
+    add_area_light("STUDIO | Left Strip", (-8, -7, -0.4), (0.88, 0.92, 1), 3000, 9, 0.30)
 
-    camera.keyframe_insert(data_path="location", frame=act3_start)
-    camera.location = (0.0, -20.6, 0.0)
-    camera.keyframe_insert(data_path="location", frame=min(total_frames, act3_start + round(1.2 * duration / BASE_TIMELINE_SECONDS * FPS)))
-    camera.location = (0.0, -19.7, 0.0)
-    camera.keyframe_insert(data_path="location", frame=min(total_frames, act3_start + round(3.2 * duration / BASE_TIMELINE_SECONDS * FPS)))
-    camera.location = (0.0, -22.0, 0.0)
-    camera.keyframe_insert(data_path="location", frame=creator_start)
-    camera_data.ortho_scale = 18.0
-    camera_data.keyframe_insert(data_path="ortho_scale", frame=act3_start)
-    camera_data.ortho_scale = 16.2
-    camera_data.keyframe_insert(data_path="ortho_scale", frame=min(total_frames, act3_start + round(1.2 * duration / BASE_TIMELINE_SECONDS * FPS)))
-    camera_data.ortho_scale = 15.5
-    camera_data.keyframe_insert(data_path="ortho_scale", frame=min(total_frames, act3_start + round(3.2 * duration / BASE_TIMELINE_SECONDS * FPS)))
-    camera_data.ortho_scale = 18.0
-    camera_data.keyframe_insert(data_path="ortho_scale", frame=creator_start)
-    for base_second in range(1, 20):
-        frame = nearest_beat(float(base_second))
-        if act3_start < frame < creator_start - 3:
-            camera.location.x = rng.uniform(-0.035, 0.035)
-            camera.keyframe_insert(data_path="location", index=0, frame=frame)
-            camera.location.z = rng.uniform(-0.026, 0.026)
-            camera.keyframe_insert(data_path="location", index=2, frame=frame)
+    def chrome_material(name: str) -> Any:
+        material = bpy.data.materials.new(name)
+        material.use_nodes = True
+        nodes, links = material.node_tree.nodes, material.node_tree.links
+        nodes.clear()
+        output = nodes.new("ShaderNodeOutputMaterial")
+        shader = nodes.new("ShaderNodeBsdfPrincipled")
+        shader.inputs["Base Color"].default_value = (0.82, 0.85, 0.90, 1.0)
+        shader.inputs["Metallic"].default_value = 1.0
+        shader.inputs["Roughness"].default_value = 0.22
+        coat = shader.inputs.get("Coat Weight")
+        if coat is None:
+            raise RuntimeError("Blender 4.5 Principled BSDF lacks Coat Weight.")
+        coat.default_value = 0.35
+        texcoord = nodes.new("ShaderNodeTexCoord")
+        mapping = nodes.new("ShaderNodeMapping")
+        mapping.inputs["Scale"].default_value = (1.0, 40.0, 1.0)
+        mapping.inputs["Rotation"].default_value[2] = math.radians(12.0)
+        noise = nodes.new("ShaderNodeTexNoise")
+        noise.inputs["Scale"].default_value = 75.0
+        noise.inputs["Detail"].default_value = 2.0
+        bump = nodes.new("ShaderNodeBump")
+        bump.inputs["Strength"].default_value = 0.08
+        bump.inputs["Distance"].default_value = 0.006
+        links.new(texcoord.outputs["Generated"], mapping.inputs["Vector"])
+        links.new(mapping.outputs["Vector"], noise.inputs["Vector"])
+        links.new(noise.outputs["Fac"], bump.inputs["Height"])
+        links.new(bump.outputs["Normal"], shader.inputs["Normal"])
+        links.new(shader.outputs["BSDF"], output.inputs["Surface"])
+        return material
+
+    chrome = chrome_material("Brushed Titanium | Anisotropic Chrome")
+    silver = chrome_material("Cold Silver | Subtitle")
+    font_glyphs = score.get("font_glyphs", {})
+    if not font_glyphs.get("underscore", False):
+        raise RuntimeError("Display font lacks underscore; creator credit cannot be rendered.")
+    font = bpy.data.fonts.load(args.font)
+    location_title = score.get("location_title", "RTC X ROADS • HYDERABAD")
+
+    act1_start, act1_end = 1, 108
+    act2_start, act2_end = 109, 288
+    act3_start, act3_end = 289, 451
+    act4_start, act4_end = 452, 504
+
+    # Act 1: giant edge-to-edge WELCOME sweep, then a clean TO sweep.
+    welcome = add_text("WELCOME", "ACT 1 | WELCOME", 7.0, chrome)
+    welcome_end = max(43, min(77, nearest_beat(2.55)))
+    key_visibility(welcome, [(act1_start, welcome_end)])
+    welcome_w = object_width(welcome)
+    key_transform(welcome, act1_start, (0, -2, 0))
+    key_transform(welcome, welcome_end, (0, -2, 0))
+    camera_pose(act1_start, -welcome_w * 0.36, 17.0)
+    camera_pose(welcome_end, welcome_w * 0.36, 17.0)
+
+    to_start = welcome_end + 1
+    to_obj = add_text("TO", "ACT 1 | TO", 10.0, chrome)
+    key_visibility(to_obj, [(to_start, act1_end)])
+    to_w = object_width(to_obj)
+    key_transform(to_obj, to_start, (0, -2, 0))
+    key_transform(to_obj, act1_end, (0, -2, 0))
+    camera_pose(to_start, -to_w * 0.28, 14.8)
+    camera_pose(act1_end, to_w * 0.28, 14.8)
+
+    # Act 2: macro DEVI glide, whip pull-back and beat-separated lock-up.
+    devi = add_text("DEVI", "ACT 2 | DEVI", 5.8, chrome, (0, -2, 1))
+    key_visibility(devi, [(act2_start, act2_end)])
+    devi_w = object_width(devi)
+    macro_end, pullback_end = round(8.2 * FPS) + 1, round(9.5 * FPS) + 1
+    key_transform(devi, act2_start, (0, -2, 0), 2.05)
+    key_transform(devi, macro_end, (0, -2, 0), 2.05)
+    key_transform(devi, pullback_end, (0, -2, 1), 1.0)
+    key_transform(devi, act2_end, (0, -2, 1), 1.0)
+    camera_pose(act2_start, -devi_w * 0.27, 12.2)
+    camera_pose(macro_end, devi_w * 0.27, 12.2)
+    camera_pose(pullback_end, 0, 18.0)
+
+    beat_hits = beats_between(9.45, 12.0)
+    hit70 = min(act2_end - 20, beat_hits[0] if beat_hits else nearest_beat(9.65))
+    hitmm = min(act2_end - 10, max(hit70 + 5, beat_hits[1] if len(beat_hits) > 1 else nearest_beat(10.35)))
+    hitrtc = min(act2_end - 2, max(hitmm + 5, beat_hits[2] if len(beat_hits) > 2 else nearest_beat(11.15)))
+    title70 = add_text("70", "ACT 2 | 70", 2.85, chrome, (0, -2, -1.15))
+    titlemm = add_text("MM", "ACT 2 | MM", 2.85, chrome, (0, -2, -1.15))
+    w70, wmm = object_width(title70), object_width(titlemm)
+    x70, xmm = -(wmm + 0.48) / 2, (w70 + 0.48) / 2
+    key_visibility(title70, [(hit70, act2_end)])
+    key_visibility(titlemm, [(hitmm, act2_end)])
+    for obj, xpos, hit in ((title70, x70, hit70), (titlemm, xmm, hitmm)):
+        key_transform(obj, hit, (xpos, -2, -1.15), 1.0)
+        key_transform(obj, min(act2_end, hit + 3), (xpos, -2, -1.05), 1.06)
+        key_transform(obj, min(act2_end, hit + 7), (xpos, -2, -1.15), 1.0)
+    subtitle = add_text(location_title, "ACT 2 | RTC X ROADS", 0.72, silver, (0, -2, -3.05))
+    key_visibility(subtitle, [(hitrtc, act2_end)])
+    key_transform(subtitle, hitrtc, (0, -2, -3.05), 0.001)
+    key_transform(subtitle, min(act2_end, hitrtc + 2), (0, -2, -3.05), 1.0)
+    key_transform(subtitle, act2_end, (0, -2, -3.05), 1.0)
+
+    electric = emission_material("ACT 2 | Razor White Lightning", (0.92, 0.97, 1, 1), 5.5)
+    rng = random.Random(70021)
+    crack_points = [(-7.2 + i * 1.03, -1.8, 2.8 - i * 0.20 + rng.uniform(-0.2, 0.2)) for i in range(15)]
+    crack = add_bolt("ACT 2 | Branching White Crack", crack_points, electric, 0.023, -1.25)
+    crack_ranges = [(max(act2_start, hitrtc - 5), min(act2_end, hitrtc - 2)),
+                    (max(act2_start, hitrtc + 9), min(act2_end, hitrtc + 12))]
+    key_visibility(crack, [(a, b) for a, b in crack_ranges if b >= a])
+    flash2 = add_area_light("ACT 2 | White Beat Recoil", (0, -1, 3.5), (0.92, 0.96, 1), 0, 12, 0.35)
+    key_visibility(flash2, [(act2_start, act2_end)])
+    key_light(flash2, [hitrtc, min(act2_end, hitrtc + 10)], 1800)
+    for hit in (hit70, hitmm, hitrtc):
+        if hit + 2 <= act2_end:
+            camera.location.x = 0.055
+            camera.keyframe_insert(data_path="location", index=0, frame=hit)
             camera.location.x = 0.0
-            camera.keyframe_insert(data_path="location", index=0, frame=min(total_frames, frame + 2))
-            camera.location.z = 0.0
-            camera.keyframe_insert(data_path="location", index=2, frame=min(total_frames, frame + 2))
+            camera.keyframe_insert(data_path="location", index=0, frame=hit + 2)
+
+    # Act 3: sky-transparent photo foreground over animated clouds and 3D lightning.
+    foreground_path = Path(args.theatre_plate)
+    storm_path = foreground_path.with_name("theatre_storm.png")
+    if not foreground_path.is_file() or not storm_path.is_file():
+        raise FileNotFoundError(f"Missing theatre cutout or storm backdrop: {foreground_path}, {storm_path}")
+    storm = add_image_plane("ACT 3 | Moving Storm Cloud Backdrop", storm_path, 0.35, False)
+    theatre = add_image_plane("ACT 3 | Sky-Alpha Devi Theatre Foreground", foreground_path, 0.05, True)
+    key_visibility(storm, [(act3_start, act3_end)])
+    key_visibility(theatre, [(act3_start, act3_end)])
+    for frame, xpos, scale in ((act3_start, 0.18, 1.0), (act3_start + 78, -0.08, 1.025),
+                               (act3_start + 150, -0.42, 1.045), (act3_end, -0.75, 1.055)):
+        frame = min(act3_end, frame)
+        storm.location.x, storm.scale = xpos, (scale, scale, scale)
+        storm.keyframe_insert(data_path="location", frame=frame)
+        storm.keyframe_insert(data_path="scale", frame=frame)
+    for frame, scale in ((act3_start, 1.0), (act3_start + 38, 1.02),
+                         (act3_start + 108, 1.04), (act3_end, 1.055)):
+        theatre.scale = (scale, scale, scale)
+        theatre.keyframe_insert(data_path="scale", frame=min(act3_end, frame))
+
+    lightning = emission_material("ACT 3 | Branching White Storm Lightning", (0.92, 0.98, 1, 1), 7)
+    drop_frame = nearest_beat(float(score.get("bass_drop_seconds", 12.0)))
+    drop_frame = max(act3_start, min(act3_end - 2, drop_frame))
+    storm_hits = [drop_frame]
+    for second in (12.0, 13.25, 14.65, 15.1, 16.0, 17.4, 18.35):
+        hit = nearest_beat(second)
+        if act3_start <= hit <= act3_end and hit not in storm_hits:
+            storm_hits.append(hit)
+    storm_hits = sorted(set(storm_hits))
+    old_interpolation = edit_preferences.keyframe_new_interpolation_type
+    edit_preferences.keyframe_new_interpolation_type = "CONSTANT"
+    # Two-frame exposure pulse on the nearest beat to the detected peak-energy drop.
+    for frame, value in (
+        (max(act3_start, drop_frame - 1), -2.0),
+        (drop_frame, 1.0),
+        (min(act3_end, drop_frame + 1), 1.0),
+        (min(act3_end, drop_frame + 2), 0.0),
+    ):
+        scene.view_settings.exposure = value
+        scene.view_settings.keyframe_insert(data_path="exposure", frame=frame)
+    edit_preferences.keyframe_new_interpolation_type = old_interpolation
+    for idx, origin in enumerate((-5.8, -1.8, 2.8, 6.2), 1):
+        points = [(origin + (i / 12 - 0.5) * 2.2 + rng.uniform(-0.22, 0.22),
+                   -0.32, 3.35 - i / 12 * 1.75 + rng.uniform(-0.16, 0.16)) for i in range(13)]
+        spine = add_bolt(f"ACT 3 | Storm Lightning Spine {idx:02d}", points, lightning, 0.026, 0.22)
+        intervals = [(max(act3_start, hit - 1), min(act3_end, hit + 2))
+                     for hit in storm_hits[::1 if idx % 2 else 2]]
+        key_visibility(spine, intervals)
+        branches = [points[5],
+                    (points[5][0] + (-0.65 if idx % 2 else 0.65), -0.32, points[5][2] - 0.30),
+                    (points[5][0] + (-1.05 if idx % 2 else 1.05), -0.32, points[5][2] - 0.70),
+                    (points[5][0] + (-1.35 if idx % 2 else 1.35), -0.32, points[5][2] - 1.05)]
+        branch = add_bolt(f"ACT 3 | Storm Lightning Branch {idx:02d}", branches, lightning, 0.014, 0.22)
+        key_visibility(branch, intervals)
+    facade = add_area_light("ACT 3 | Beat-Synced Theatre Facade Flash",
+                            (0, -0.4, 4), (0.90, 0.95, 1), 0, 15, 5)
+    key_visibility(facade, [(act3_start, act3_end)])
+    key_light(facade, storm_hits, 5400)
+
+    # Act 4: readable silver credit on pure black; theatre stays hidden.
+    creator = add_text("mr__vikky_07", "ACT 4 | CREATOR CREDIT mr__vikky_07", 2.25, chrome)
+    key_visibility(creator, [(act4_start, act4_end)])
+    key_transform(creator, act4_start, (0, -2, 0), 0.97)
+    key_transform(creator, act4_start + 20, (0, -2, 0), 1.0)
+    key_transform(creator, act4_end - 2, (0, -2, 0), 1.04)
+    key_transform(creator, act4_end, (0, -2, 0), 0.001)
+    camera_pose(act4_start, 0, 18)
+    camera_pose(act4_end - 4, 0, 16.8, -20.8)
+    scene.view_settings.exposure = 0.0
+    scene.view_settings.keyframe_insert(data_path="exposure", frame=act4_start)
+    scene.view_settings.exposure = -5.0
+    scene.view_settings.keyframe_insert(data_path="exposure", frame=act4_end)
+
+    dust_mat = emission_material("STUDIO | Sparse White Dust", (0.70, 0.78, 0.88, 1), 0.55)
+    dust_rng = random.Random(70070)
+    for idx in range(34):
+        bpy.ops.mesh.primitive_ico_sphere_add(
+            subdivisions=1, radius=1.0,
+            location=(dust_rng.uniform(-7.1, 7.1), -0.9, dust_rng.uniform(-3, 3)),
+        )
+        dust = bpy.context.object
+        dust.name = f"STUDIO | Dust Spark {idx + 1:02d}"
+        dust.scale = (0.010, 0.010, 0.010)
+        dust.data.materials.append(dust_mat)
+        dust.keyframe_insert(data_path="location", frame=1)
+        dust.location.x += dust_rng.uniform(-0.20, 0.20)
+        dust.location.z += dust_rng.uniform(-0.18, 0.18)
+        dust.keyframe_insert(data_path="location", frame=total_frames)
 
     def find_socket(sockets, *names):
         for target in names:
@@ -1118,57 +1182,27 @@ def blender_main() -> None:
     balance = tree.nodes.new("CompositorNodeColorBalance")
     glow = tree.nodes.new("CompositorNodeGlare")
     lens = tree.nodes.new("CompositorNodeLensdist")
-    streaks = tree.nodes.new("CompositorNodeGlare")
     composite = tree.nodes.new("CompositorNodeComposite")
-
-    # Set modes before resolving dynamic sockets; Blender can rebuild the input collection.
     balance.correction_method = "LIFT_GAMMA_GAIN"
     glow.glare_type = "FOG_GLOW"
     glow.quality = "HIGH"
     lens.distortion_type = "HORIZONTAL"
-    streaks.glare_type = "STREAKS"
-    streaks.quality = "HIGH"
-
-    print(
-        "COMPOSITOR_SOCKET_AUDIT "
-        + repr([
-            (
-                node.name,
-                node.bl_idname,
-                [
-                    (socket.name, socket.bl_idname, socket.type, getattr(socket, "identifier", ""))
-                    for socket in node.inputs
-                ],
-            )
-            for node in (balance, glow, lens, streaks)
-        ]),
-        flush=True,
-    )
-
-    # Blender 4.5 Color Balance RGB values are node properties, not scalar input sockets.
-    balance.lift = (0.985, 0.995, 1.015)
-    balance.gamma = (1.0, 1.005, 1.02)
-    balance.gain = (1.035, 1.055, 1.08)
-
-    safe_set_socket(glow, "Threshold", 1.5)
+    print("COMPOSITOR_SOCKET_AUDIT " + repr([
+        (node.name, node.bl_idname,
+         [(sock.name, sock.bl_idname, sock.type, getattr(sock, "identifier", "")) for sock in node.inputs])
+        for node in (balance, glow, lens)
+    ]), flush=True)
+    balance.lift = (0.995, 0.998, 1.005)
+    balance.gamma = (1.0, 1.0, 1.008)
+    balance.gain = (1.015, 1.02, 1.03)
+    safe_set_socket(glow, "Threshold", 2.2)
+    safe_set_socket(glow, ("Mix",), -0.82)
     safe_set_socket(lens, ("Distortion", "Distortion Radial", "Distortion Amount"), 0.0)
     safe_set_socket(lens, "Dispersion", 0.0)
-    lightning_frame = nearest_beat(11.7)
-    for key_frame, dispersion in (
-        (max(1, lightning_frame - 1), 0.0),
-        (lightning_frame, 0.035),
-        (min(total_frames, lightning_frame + 2), 0.0),
-    ):
-        safe_set_socket(lens, "Dispersion", dispersion, keyframe_at=key_frame)
-
-    safe_set_socket(streaks, "Threshold", 3.8)
-    safe_set_socket(streaks, ("Streaks", "Streak Count"), 4)
-
     safe_link(tree, render_layers, ("Image",), balance, ("Image", "Color"))
     safe_link(tree, balance, ("Image", "Color"), glow, ("Image",))
     safe_link(tree, glow, ("Image",), lens, ("Image",))
-    safe_link(tree, lens, ("Image",), streaks, ("Image",))
-    safe_link(tree, streaks, ("Image",), composite, ("Image",))
+    safe_link(tree, lens, ("Image",), composite, ("Image",))
 
     output_root = Path(args.output_dir)
     frames_dir = output_root / "frames"
@@ -1179,118 +1213,49 @@ def blender_main() -> None:
             raise RuntimeError("Smoke validation expected Cycles CPU.")
         if not scene.cycles.use_denoising or scene.cycles.denoiser != "OPENIMAGEDENOISE":
             raise RuntimeError("Smoke validation expected Cycles OpenImageDenoise.")
-        if not scene.render.use_motion_blur or scene.render.motion_blur_shutter <= 0:
-            raise RuntimeError("Smoke validation expected true render motion blur.")
-        if not scene.use_nodes or scene.node_tree is None:
-            raise RuntimeError("Smoke validation expected an enabled native compositor.")
-        nodes_by_type: dict[str, list[Any]] = {}
-        for node in scene.node_tree.nodes:
-            nodes_by_type.setdefault(node.bl_idname, []).append(node)
-        required_sockets = {
-            "CompositorNodeColorBalance": ("Image", "Lift", "Gamma", "Gain"),
-            "CompositorNodeLensdist": ("Image", "Distortion", "Dispersion"),
-        }
-        for node_type, sockets in required_sockets.items():
-            candidates = nodes_by_type.get(node_type, [])
-            if not candidates:
-                raise RuntimeError(f"Required compositor node missing: {node_type}")
-            for node in candidates:
-                socket_names = {socket.name for socket in node.inputs}
-                missing = [socket for socket in sockets if socket not in socket_names]
-                if missing:
-                    raise RuntimeError(f"{node_type} missing input sockets: {missing}")
-        glare_nodes = nodes_by_type.get("CompositorNodeGlare", [])
-        if len(glare_nodes) < 2:
-            raise RuntimeError("Both Fog Glow and Streaks compositor nodes are required.")
-        for node in glare_nodes:
-            socket_names = {socket.name for socket in node.inputs}
-            if "Image" not in socket_names or "Threshold" not in socket_names:
-                raise RuntimeError("Glare node missing Image/Threshold input sockets.")
-            if node.glare_type == "STREAKS" and "Streaks" not in socket_names:
-                raise RuntimeError("Streaks node is missing the Streaks input socket.")
-        glare_modes = {node.glare_type for node in glare_nodes}
-        if not {"FOG_GLOW", "STREAKS"}.issubset(glare_modes):
-            raise RuntimeError(f"Glare mode validation failed: {sorted(glare_modes)}")
-        required_bsdf = bpy.data.materials.get("ACT 3 | Devi Theatre Storm Plate")
-        chrome_bsdf_material = bpy.data.materials.get("Brushed Titanium | Anisotropic Chrome")
-        if required_bsdf is None or chrome_bsdf_material is None:
-            raise RuntimeError("Theatre/chrome Principled BSDF materials were not created.")
-        for material in (required_bsdf, chrome_bsdf_material):
-            shader = material.node_tree.nodes.get("Principled BSDF")
-            if shader is None:
-                raise RuntimeError(f"Principled BSDF node missing in {material.name}.")
-            for socket_name in ("Emission Color", "Coat Weight", "Metallic"):
-                if shader.inputs.get(socket_name) is None:
-                    raise RuntimeError(
-                        f"Principled BSDF socket {socket_name!r} missing in {material.name}."
-                    )
-        text_bodies = {
-            obj.data.body for obj in bpy.data.objects
-            if obj.type == "FONT"
-        }
-        required_titles = {
-            "WELCOME TO DEVI 70MM",
-            location_title,
-            "mr__vikky_07",
-        }
-        missing_titles = required_titles - text_bodies
-        if missing_titles:
-            raise RuntimeError(f"Required smoke-test title objects are missing: {sorted(missing_titles)}")
-
-        scene.render.resolution_percentage = 10
+        if not scene.render.use_motion_blur or abs(scene.render.motion_blur_shutter - 0.45) > 1e-6:
+            raise RuntimeError("Smoke validation expected 0.45-shutter motion blur.")
+        glare_nodes = [n for n in scene.node_tree.nodes if n.bl_idname == "CompositorNodeGlare"]
+        if len(glare_nodes) != 1 or glare_nodes[0].glare_type != "FOG_GLOW":
+            raise RuntimeError("Only one restrained FOG_GLOW node is permitted.")
         smoke_frames = (
-            ("act1", nearest_beat(1.8)),
-            ("act2", nearest_beat(9.0)),
-            ("act3", nearest_beat(11.7)),
-            ("act4", nearest_beat(18.0)),
+            ("welcome", round(1.45 * FPS) + 1),
+            ("to", round(3.55 * FPS) + 1),
+            ("devi_macro", round(6.10 * FPS) + 1),
+            ("lockup", min(act2_end, max(hitrtc + 2, round(11.0 * FPS) + 1))),
+            ("storm", nearest_beat(15.1)),
+            ("outro", round(19.55 * FPS) + 1),
         )
-        for act_name, frame in smoke_frames:
+        scene.render.resolution_percentage = 35
+        for name, frame in smoke_frames:
             scene.frame_set(frame)
-            if act_name == "act1":
-                visible_title_names = ("ACT 1 | WELCOME TO",)
-            elif act_name == "act2":
-                visible_title_names = ("ACT 2 | WELCOME TO DEVI 70MM", "ACT 2 | RTC X ROADS")
-            elif act_name == "act4":
-                visible_title_names = ("ACT 4 | CREATOR CREDIT mr__vikky_07",)
-            else:
-                visible_title_names = ()
-            for title_name in visible_title_names:
-                title_obj = bpy.data.objects.get(title_name)
-                if title_obj is None or max(title_obj.scale) < 0.05:
-                    raise RuntimeError(
-                        f"{act_name} smoke frame {frame} does not show required title {title_name!r}."
-                    )
-            if act_name == "act3":
-                theatre_obj = bpy.data.objects.get("ACT 3 | Exact Devi Theatre Photo")
-                bolt_obj = bpy.data.objects.get("ACT 2-3 | Main Branching Lightning")
-                flash_obj = bpy.data.objects.get("ACT 3 | Beat-Synced Facade Lightning")
-                if theatre_obj is None or theatre_obj.scale.x < 0.5:
-                    raise RuntimeError("Act 3 smoke frame does not show the theatre plate.")
-                if bolt_obj is None or bolt_obj.scale.x < 0.5:
-                    raise RuntimeError("Act 3 smoke frame does not show the electric bolt.")
-                if flash_obj is None or flash_obj.data.energy < 1000.0:
-                    raise RuntimeError("Act 3 smoke frame does not include the facade lightning flash.")
-            smoke_path = output_root / f"smoke_{act_name}_{frame:04d}.png"
-            scene.render.filepath = str(output_root / f"smoke_{act_name}_{frame:04d}")
+            expected_theatre = name == "storm"
+            if theatre.hide_render != (not expected_theatre) or storm.hide_render != (not expected_theatre):
+                raise RuntimeError(f"Theatre/storm visibility leak in {name} frame {frame}.")
+            if name == "welcome" and welcome.hide_render:
+                raise RuntimeError("WELCOME is hidden in its visual smoke frame.")
+            if name == "to" and to_obj.hide_render:
+                raise RuntimeError("TO is hidden in its visual smoke frame.")
+            if name == "devi_macro" and devi.hide_render:
+                raise RuntimeError("DEVI macro is hidden in its visual smoke frame.")
+            if name == "lockup" and any(obj.hide_render for obj in (devi, title70, titlemm, subtitle)):
+                raise RuntimeError("DEVI / 70MM / RTC lock-up is incomplete.")
+            if name == "outro" and creator.hide_render:
+                raise RuntimeError("mr__vikky_07 is hidden in its visual smoke frame.")
+            if name == "storm":
+                active_bolts = [obj for obj in bpy.data.objects
+                                if obj.name.startswith("ACT 3 | Storm Lightning") and not obj.hide_render]
+                if not active_bolts:
+                    raise RuntimeError("Act 3 smoke frame contains no visible branching lightning.")
+            smoke_path = output_root / f"smoke_{name}_{frame:04d}.png"
+            scene.render.filepath = str(output_root / f"smoke_{name}_{frame:04d}")
             bpy.ops.render.render(write_still=True)
             if not smoke_path.is_file() or smoke_path.stat().st_size == 0:
-                raise RuntimeError(f"{act_name} multi-act smoke output missing/empty: {smoke_path}")
-            print(
-                f"BLENDER_4_5_SMOKE_FRAME_OK act={act_name} frame={frame} "
-                f"file={smoke_path} bytes={smoke_path.stat().st_size}",
-                flush=True,
-            )
-        if len(smoke_frames) != 4:
-            raise RuntimeError("Expected four representative smoke frames.")
-        print(
-            "BLENDER_4_5_MULTI_ACT_SMOKE_OK "
-            f"font={args.font} bullet={font_glyphs.get('bullet')} "
-            f"underscore={font_glyphs.get('underscore')} "
-            f"cycles={scene.render.engine} device={scene.cycles.device} "
-            f"denoiser={scene.cycles.denoiser} motion_blur={scene.render.use_motion_blur} "
-            f"compositor={scene.use_nodes}",
-            flush=True,
-        )
+                raise RuntimeError(f"Job 0 smoke image missing or empty: {smoke_path}")
+            print(f"JOB0_VISUAL_SMOKE_FRAME_OK act={name} frame={frame} file={smoke_path}", flush=True)
+        if len(smoke_frames) != 6:
+            raise RuntimeError("Six critical visual proof frames were not rendered.")
+        print("BLENDER_4_5_SIX_FRAME_SMOKE_OK", flush=True)
         return
 
     def render_frame(frame: int) -> Path:
