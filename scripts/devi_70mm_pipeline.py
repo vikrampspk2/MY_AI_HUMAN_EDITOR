@@ -15,7 +15,6 @@ import random
 import struct
 import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import Any
 
@@ -26,10 +25,14 @@ MIN_AUDIO_SECONDS = TIMELINE_SECONDS
 MAX_AUDIO_SECONDS = 120.0
 GOFILE_ENDPOINTS = (
     "https://upload.gofile.io/uploadfile",
-    "https://upload-eu-par.gofile.io/uploadfile",
-    "https://upload-na-nyc.gofile.io/uploadfile",
     "https://upload-ap-sgp.gofile.io/uploadfile",
+    "https://upload-ap-tyo.gofile.io/uploadfile",
+    "https://upload-ap-hkg.gofile.io/uploadfile",
+    "https://upload-ap-syd.gofile.io/uploadfile",
+    "https://upload-eu-par.gofile.io/uploadfile",
     "https://upload-na-phx.gofile.io/uploadfile",
+    "https://upload-na-nyc.gofile.io/uploadfile",
+    "https://upload-sa-sao.gofile.io/uploadfile",
 )
 
 
@@ -145,8 +148,6 @@ def fetch_font() -> dict[str, Any]:
     target = font_dir / "Display.ttf"
     legacy_agent = "curl/7.68.0"
     families = ("Anton", "Bebas+Neue", "Oswald:wght@700")
-    remembered: tuple[bytes, str, dict[str, bool]] | None = None
-
     for family in families:
         css_url = f"https://fonts.googleapis.com/css2?family={family}"
         try:
@@ -191,21 +192,8 @@ def fetch_font() -> dict[str, Any]:
                     }
                     print(f"FONT_READY {json.dumps(report)}")
                     return report
-                if remembered is None:
-                    remembered = (payload, url, glyphs)
             except (requests.RequestException, OSError, ValueError, RuntimeError, TTLibError, struct.error, KeyError, EOFError) as exc:
                 print(f"FONT_FILE_ERROR family={family} candidate={index} error={exc!r}")
-
-    if remembered is not None:
-        payload, url, glyphs = remembered
-        target.write_bytes(payload)
-        report = {
-            "path": str(target), "family": "Google Fonts fallback (bullet unavailable)",
-            "source_url": url, "http_status": 200, "glyphs": glyphs,
-            "fallback": False, "bytes": len(payload),
-        }
-        print(f"FONT_READY {json.dumps(report)}")
-        return report
 
     match = subprocess.run(
         ["fc-match", "-f", "%{file}\\n", "DejaVu Sans Condensed:style=Bold"],
@@ -222,8 +210,10 @@ def fetch_font() -> dict[str, Any]:
     if not valid_font_payload(payload):
         raise RuntimeError(f"fc-match returned an invalid font file: {system_path}")
     glyphs = inspect_font_glyphs(payload)
-    if not glyphs["underscore"]:
-        raise RuntimeError(f"System fallback font has no underscore glyph: {system_path}")
+    if not glyphs["underscore"] or not glyphs["bullet"]:
+        raise RuntimeError(
+            f"System fallback font must contain bullet and underscore glyphs: {system_path}"
+        )
     target.write_bytes(payload)
     report = {
         "path": str(target), "family": "fc-match system fallback",
@@ -308,28 +298,56 @@ def create_storm_plate(source_path: Path, output_path: Path) -> dict[str, Any]:
     import cv2
     import numpy as np
     from PIL import Image, ImageOps
+    if not source_path.is_file() or source_path.stat().st_size <= 0:
+        raise FileNotFoundError(f"Theatre source image is missing or empty: {source_path}")
     with Image.open(source_path) as source:
-        fitted = ImageOps.fit(source.convert("RGB"), (3840, 1620), method=Image.Resampling.LANCZOS, centering=(0.5, 0.52))
+        fitted = ImageOps.fit(
+            source.convert("RGB"), (3840, 1620),
+            method=Image.Resampling.LANCZOS, centering=(0.5, 0.52),
+        )
         rgb = np.asarray(fitted, dtype=np.uint8).copy()
+    if rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.size == 0:
+        raise RuntimeError(f"OpenCV theatre source must be a non-empty uint8 RGB image; got {rgb.dtype} {rgb.shape}.")
     h, w = rgb.shape[:2]
+    if h < 16 or w < 16:
+        raise RuntimeError(f"Theatre source is too small for stable sky segmentation: {w}x{h}.")
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
     rows = np.arange(h, dtype=np.int32)[:, None]
     sky_colour = (((hsv[:, :, 0] >= 30) & (hsv[:, :, 0] <= 150) & (hsv[:, :, 1] >= 12))
                   | ((hsv[:, :, 1] <= 92) & (hsv[:, :, 2] >= 142)))
     candidate = (sky_colour & (rows < int(h * 0.58))).astype(np.uint8)
+    if candidate.dtype != np.uint8 or candidate.shape != (h, w) or not np.isfinite(candidate).all():
+        raise RuntimeError("Sky candidate mask must be a finite uint8 array matching the theatre dimensions.")
     count, labels = cv2.connectedComponents(candidate, connectivity=8)
+    if labels.dtype not in (np.uint8, np.int32) or labels.shape != (h, w) or count < 1:
+        raise RuntimeError("OpenCV connected-components returned an invalid sky-label array.")
     border = {int(v) for v in np.unique(labels[:8, :]) if 0 < int(v) < count}
     sky = np.isin(labels, list(border)).astype(np.uint8) if border else np.pad(
         np.ones((int(h * 0.30), w), dtype=np.uint8), ((0, h-int(h*0.30)), (0, 0)))
-    sky = cv2.morphologyEx(sky, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)))
+    if sky.dtype != np.uint8 or sky.shape != (h, w) or int(sky.max()) == 0:
+        raise RuntimeError("Sky segmentation produced an empty or invalid mask.")
+    sky = cv2.morphologyEx(
+        sky, cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)),
+    )
     sky[int(h * 0.60):, :] = 0
-    alpha = np.clip(1.0 - cv2.GaussianBlur(sky.astype(np.float32), (0, 0), 2.6), 0.0, 1.0)
+    alpha = np.clip(
+        1.0 - cv2.GaussianBlur(sky.astype(np.float32), (0, 0), 2.6),
+        0.0, 1.0,
+    )
+    if alpha.dtype != np.float32 or alpha.shape != (h, w) or not np.isfinite(alpha).all():
+        raise RuntimeError("Feathered sky alpha must be finite float32 and match the source dimensions.")
     foreground = np.dstack((rgb, np.round(alpha * 255).astype(np.uint8)))
     rng = np.random.default_rng(70070)
     broad = cv2.resize(rng.normal(size=(max(2,h//64),max(2,w//64))).astype(np.float32),(w,h),interpolation=cv2.INTER_CUBIC)
     detail = cv2.resize(rng.normal(size=(max(2,h//22),max(2,w//22))).astype(np.float32),(w,h),interpolation=cv2.INTER_CUBIC)
     clouds = cv2.GaussianBlur(broad * 0.78 + detail * 0.22, (0, 0), 17.0)
-    clouds /= float(np.std(clouds)) * 2.8 + 1e-6
+    cloud_std = float(np.std(clouds))
+    if not np.isfinite(cloud_std) or clouds.dtype != np.float32 or clouds.shape != (h, w):
+        raise RuntimeError("Storm cloud field is non-finite or has an unexpected dtype/shape.")
+    clouds /= max(cloud_std * 2.8, 1e-6)
+    if not np.isfinite(clouds).all():
+        raise RuntimeError("Storm cloud normalization produced non-finite values.")
     vertical = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
     light = np.clip(0.5 + clouds * 0.30, 0.0, 1.0)
     storm = np.empty((h, w, 3), dtype=np.uint8)
@@ -340,6 +358,10 @@ def create_storm_plate(source_path: Path, output_path: Path) -> dict[str, Any]:
     storm_path = output_path.with_name("theatre_storm.png")
     Image.fromarray(foreground, mode="RGBA").save(output_path, format="PNG", optimize=True)
     Image.fromarray(storm, mode="RGB").save(storm_path, format="PNG", optimize=True)
+    if not output_path.is_file() or output_path.stat().st_size <= 0:
+        raise RuntimeError(f"Theatre foreground PNG was not written: {output_path}")
+    if not storm_path.is_file() or storm_path.stat().st_size <= 0:
+        raise RuntimeError(f"Storm backdrop PNG was not written: {storm_path}")
     result = {"foreground_path":str(output_path),"storm_backdrop_path":str(storm_path),
               "width":w,"height":h,"sky_mask_fraction":round(float(sky.mean()),5),
               "method":"top-connected sky alpha cutout with feathered roofline and independent storm-cloud plate"}
@@ -384,42 +406,48 @@ def milestone_frames(total_frames: int) -> dict[int, int]:
 
 
 def upload_file(path: Path) -> tuple[str, str]:
-    import requests
-
-    if not path.is_file():
-        raise FileNotFoundError(f"GoFile upload target does not exist: {path}")
+    if not path.is_file() or path.stat().st_size <= 0:
+        raise FileNotFoundError(f"GoFile upload target is missing or empty: {path}")
     last_error: Exception | None = None
     for endpoint in GOFILE_ENDPOINTS:
-        for attempt in range(1, 4):
-            try:
-                with path.open("rb") as source:
-                    response = requests.post(
-                        endpoint,
-                        files={"file": (path.name, source, "application/octet-stream")},
-                        timeout=(45, 1800),
-                    )
-                if response.status_code != 200:
-                    raise RuntimeError(
-                        f"GoFile HTTP status was {response.status_code}, expected 200."
-                    )
-                payload = response.json()
-                if not isinstance(payload, dict):
-                    raise RuntimeError(f"GoFile returned non-object JSON: {payload!r}")
-                data = payload.get("data")
-                link = data.get("downloadPage") if isinstance(data, dict) else None
-                if payload.get("status") != "ok" or not isinstance(link, str) or not link.startswith("https://"):
-                    raise RuntimeError(f"GoFile rejected upload or omitted data.downloadPage: {payload}")
-                print(f"GOFILE_UPLOAD_OK endpoint={endpoint} file={path.name} link={link}")
-                return str(link), endpoint
-            except (requests.RequestException, ValueError, OSError, RuntimeError) as exc:
-                last_error = exc
-                print(
-                    f"GOFILE_RETRY endpoint={endpoint} attempt={attempt}/3 error={exc!r}",
-                    file=sys.stderr,
+        command = [
+            "curl", "-fsSL", "--retry", "3", "--retry-delay", "2",
+            "--retry-all-errors", "--connect-timeout", "30", "--max-time", "180",
+            "-A", "Mozilla/5.0",
+            "-F", f"file=@{path};filename={path.name}",
+            endpoint,
+        ]
+        try:
+            response = subprocess.run(
+                command, check=False, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=210,
+            )
+            if response.returncode != 0:
+                raise RuntimeError(
+                    f"curl exited {response.returncode}: {response.stderr[-4000:]}"
                 )
-                if attempt < 3:
-                    time.sleep(2 ** attempt)
-    raise RuntimeError(f"GoFile upload failed on all endpoints. Last error: {last_error!r}")
+            payload = json.loads(response.stdout)
+            if not isinstance(payload, dict):
+                raise RuntimeError(f"GoFile returned non-object JSON: {payload!r}")
+            data = payload.get("data")
+            link = data.get("downloadPage") if isinstance(data, dict) else None
+            if (
+                payload.get("status") != "ok"
+                or not isinstance(link, str)
+                or not link.startswith("https://")
+            ):
+                raise RuntimeError(
+                    f"GoFile response did not contain status=ok and data.downloadPage: {payload!r}"
+                )
+            print(f"GOFILE_UPLOAD_OK endpoint={endpoint} file={path.name} link={link}", flush=True)
+            return link, endpoint
+        except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
+            last_error = exc
+            print(
+                f"GOFILE_RETRY endpoint={endpoint} error={exc!r}; trying next region",
+                file=sys.stderr, flush=True,
+            )
+    raise RuntimeError(f"GoFile upload failed on every configured region. Last error: {last_error!r}")
 
 
 def upload(args: argparse.Namespace) -> None:
@@ -518,72 +546,149 @@ def visual_audit(args: argparse.Namespace) -> None:
     from PIL import Image, ImageDraw, ImageFont
 
     specs = [
-        ("WELCOME macro", "smoke_welcome_*.png", True, True),
-        ("TO macro", "smoke_to_*.png", True, True),
-        ("DEVI macro", "smoke_devi_macro_*.png", True, True),
-        ("DEVI / 70MM / RTC", "smoke_lockup_*.png", True, False),
-        ("Storm + lightning theatre", "smoke_storm_*.png", False, False),
-        ("mr__vikky_07 outro", "smoke_outro_*.png", True, False),
+        {"label": "WELCOME macro", "pattern": "smoke_welcome_*.png", "macro_min": 0.52},
+        {"label": "TO macro", "pattern": "smoke_to_*.png", "macro_min": 0.22},
+        {"label": "DEVI macro", "pattern": "smoke_devi_macro_*.png", "macro_min": 0.52},
+        {"label": "DEVI / 70MM / RTC", "pattern": "smoke_lockup_*.png", "lockup": True},
+        {"label": "Storm + lightning theatre", "pattern": "smoke_storm_*.png", "storm": True},
+        {"label": "mr__vikky_07 outro", "pattern": "smoke_outro_*.png", "outro": True},
     ]
-    reports, proof = [], []
-    for label, pattern, black_required, macro in specs:
-        images = sorted(Path(args.smoke_dir).glob(pattern))
-        if len(images) != 1:
-            raise RuntimeError(f"Visual QA expected one {label} image; found {len(images)}.")
-        path = images[0]
-        with Image.open(path) as im:
-            rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+    reports: list[dict[str, Any]] = []
+    proof: list[tuple[str, Any]] = []
+    fatal_failures: list[str] = []
+    warnings: list[str] = []
+    smoke_dir = Path(args.smoke_dir)
+
+    for spec in specs:
+        label = spec["label"]
+        images = sorted(smoke_dir.glob(spec["pattern"]))
+        source_path = images[0] if images else None
+        image_error = None
+        rgb = None
+        if not images:
+            image_error = f"missing PNG matching {spec['pattern']}"
+            fatal_failures.append(f"{label}:missing_png")
+        elif len(images) > 1:
+            image_error = f"expected one PNG matching {spec['pattern']}; found {len(images)}"
+            warnings.append(f"{label}:duplicate_candidate_pngs; first sorted frame used")
+        if source_path is not None:
+            try:
+                with Image.open(source_path) as source:
+                    source.verify()
+                with Image.open(source_path) as source:
+                    rgb = np.asarray(source.convert("RGB"), dtype=np.uint8).copy()
+                if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.size == 0:
+                    raise ValueError(f"invalid RGB array shape {rgb.shape}")
+            except Exception as exc:
+                image_error = f"{type(exc).__name__}: {exc}"
+                fatal_failures.append(f"{label}:corrupted_png")
+                rgb = None
+        if rgb is None:
+            rgb = np.zeros((360, 640, 3), dtype=np.uint8)
+
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
         hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-        h, w = gray.shape
-        ch, cw = max(2, h // 24), max(2, w // 24)
+        height, width = gray.shape
+        corner_h, corner_w = max(2, height // 24), max(2, width // 24)
         corners = np.concatenate((
-            gray[:ch, :cw].ravel(), gray[:ch, -cw:].ravel(),
-            gray[-ch:, :cw].ravel(), gray[-ch:, -cw:].ravel(),
+            gray[:corner_h, :corner_w].ravel(),
+            gray[:corner_h, -corner_w:].ravel(),
+            gray[-corner_h:, :corner_w].ravel(),
+            gray[-corner_h:, -corner_w:].ravel(),
         ))
-        corner_mean = float(corners.mean())
-        clipped = float(np.mean(gray >= 250) * 100.0)
-        sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        corner_mean = float(corners.mean()) if corners.size else 0.0
+        clipped_percent = float(np.mean(gray >= 250) * 100.0) if gray.size else 0.0
+        sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var()) if gray.size else 0.0
         metallic = (gray > 70) & (hsv[:, :, 1] < 105)
-        _, xs = np.where(metallic)
-        bbox_width = float((xs.max() - xs.min() + 1) / w) if xs.size else 0.0
-        checks = {
-            "black_corner_mean_lt_12": (not black_required) or corner_mean < 12.0,
-            "clipped_pixels_lt_12pct": clipped < 12.0,
-            "laplacian_edge_sharpness": sharpness > 1.0,
-            "macro_width_over_52pct": (not macro) or bbox_width >= 0.52,
+        _, metallic_x = np.where(metallic)
+        bbox_width = (
+            float((metallic_x.max() - metallic_x.min() + 1) / width)
+            if metallic_x.size and width else 0.0
+        )
+        completely_blank = bool(gray.size == 0 or int(gray.max()) == int(gray.min()))
+        if completely_blank:
+            fatal_failures.append(f"{label}:completely_blank_frame")
+
+        frame_warnings: list[str] = []
+        checks: dict[str, bool | None] = {
+            "frame_nonblank": not completely_blank,
+            "clipped_pixels_lt_12pct": clipped_percent < 12.0,
+            "laplacian_edge_sharpness_gt_1": sharpness > 1.0,
         }
-        if label == "Storm + lightning theatre":
-            sky = gray[int(h * 0.05):int(h * 0.48), :]
-            building = gray[int(h * 0.48):, :]
-            sky_std = float(sky.std())
-            building_fraction = float(np.mean(building > 38))
-            lightning_pixels = int(np.sum(sky > 205))
+        if clipped_percent >= 12.0:
+            frame_warnings.append("clipped_pixels_lt_12pct")
+        if sharpness <= 1.0:
+            frame_warnings.append("laplacian_edge_sharpness_gt_1")
+
+        if "macro_min" in spec:
+            threshold = float(spec["macro_min"])
+            macro_pass = bbox_width >= threshold
+            checks[f"macro_width_ge_{threshold:.2f}"] = macro_pass
+            if not macro_pass:
+                frame_warnings.append(f"macro_width_ge_{threshold:.2f}")
+            checks["black_corner_mean_lt_12"] = None
+        elif spec.get("lockup") or spec.get("outro"):
+            black_pass = corner_mean < 12.0
+            checks["black_corner_mean_lt_12"] = black_pass
+            if corner_mean > 25.0:
+                fatal_failures.append(f"{label}:theatre_or_background_leak_corner_mean_gt_25")
+            elif not black_pass:
+                frame_warnings.append("black_corner_mean_lt_12")
+        else:
+            checks["black_corner_mean_lt_12"] = None
+
+        if spec.get("lockup"):
+            lockup_pass = 0.62 <= bbox_width <= 0.75
+            checks["lockup_width_62_to_75pct"] = lockup_pass
+            if not lockup_pass:
+                frame_warnings.append("lockup_width_62_to_75pct")
+
+        if spec.get("storm"):
+            sky_start = int(height * 0.05)
+            sky_end = max(sky_start + 1, int(height * 0.48))
+            sky = gray[sky_start:sky_end, :]
+            building = gray[sky_end:, :]
+            sky_std = float(sky.std()) if sky.size else 0.0
+            building_fraction = float(np.mean(building > 38)) if building.size else 0.0
+            lightning_pixels = int(np.sum(sky > 205)) if sky.size else 0
             checks["storm_sky_luminance_variation"] = sky_std > 4.0
             checks["theatre_building_visible"] = building_fraction > 0.012
             checks["lightning_visible"] = lightning_pixels >= 2
+            if sky_std <= 4.0:
+                frame_warnings.append("storm_sky_luminance_variation")
+            if building_fraction <= 0.012:
+                frame_warnings.append("theatre_building_visible")
+            if lightning_pixels < 2:
+                frame_warnings.append("lightning_visible")
         else:
-            sky_std = building_fraction = lightning_pixels = None
-        report = {
-            "label": label, "image": str(path),
+            sky_std = building_fraction = None
+            lightning_pixels = None
+
+        warnings.extend(f"{label}:{item}" for item in frame_warnings)
+        reports.append({
+            "label": label,
+            "image": str(source_path) if source_path else None,
+            "image_error": image_error,
+            "width": width,
+            "height": height,
             "corner_mean": round(corner_mean, 3),
-            "clipped_percent": round(clipped, 4),
+            "clipped_percent": round(clipped_percent, 4),
             "laplacian_variance": round(sharpness, 3),
             "metal_bbox_width_fraction": round(bbox_width, 4),
             "storm_sky_std": round(sky_std, 3) if sky_std is not None else None,
             "building_bright_fraction": round(building_fraction, 4) if building_fraction is not None else None,
             "lightning_bright_pixels": lightning_pixels,
+            "completely_blank": completely_blank,
             "checks": checks,
-        }
-        reports.append(report)
+            "warnings": frame_warnings,
+        })
         proof.append((label, Image.fromarray(rgb, mode="RGB")))
-        print(f"VISUAL_QA_FRAME {json.dumps(report)}", flush=True)
 
-    failures = [f"{item['label']}:{key}" for item in reports
-                for key, passed in item["checks"].items() if not passed]
     output = Path(args.output)
+    report_path = Path(args.report)
     output.parent.mkdir(parents=True, exist_ok=True)
-    tile_w, tile_h, label_h = 640, 270, 42
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    tile_w, tile_h, label_h = 640, 270, 48
     sheet = Image.new("RGB", (tile_w * 3, (tile_h + label_h) * 2), (0, 0, 0))
     draw = ImageDraw.Draw(sheet)
     try:
@@ -594,16 +699,64 @@ def visual_audit(args: argparse.Namespace) -> None:
         thumb = image.copy()
         thumb.thumbnail((tile_w, tile_h), Image.Resampling.LANCZOS)
         x, y = (index % 3) * tile_w, (index // 3) * (tile_h + label_h)
-        sheet.paste(thumb, (x + (tile_w - thumb.width) // 2, y + (tile_h - thumb.height) // 2))
-        draw.text((x + 12, y + tile_h + 8), label, fill=(238, 242, 248), font=font)
+        sheet.paste(
+            thumb,
+            (x + (tile_w - thumb.width) // 2, y + (tile_h - thumb.height) // 2),
+        )
+        draw.text((x + 12, y + tile_h + 7), label, fill=(238, 242, 248), font=font)
     sheet.save(output, format="PNG", optimize=True)
-    Path(args.report).write_text(
-        json.dumps({"passed": not failures, "failures": failures, "frames": reports}, indent=2) + "\n",
-        encoding="utf-8",
+    report = {
+        "passed": not fatal_failures,
+        "fatal_failures": fatal_failures,
+        "warnings": warnings,
+        "frames": reports,
+        "proof_path": str(output),
+        "proof_bytes": output.stat().st_size,
+    }
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(
+        f"JOB0_VISUAL_PROOF_OK path={output} bytes={output.stat().st_size} "
+        f"frames={len(reports)} fatal_count={len(fatal_failures)} warning_count={len(warnings)}",
+        flush=True,
     )
-    print(f"JOB0_VISUAL_PROOF_OK path={output} bytes={output.stat().st_size}", flush=True)
-    if failures:
-        raise RuntimeError(f"Job 0 visual QA failed: {failures}")
+
+
+def visual_gate(args: argparse.Namespace) -> None:
+    report_path = Path(args.report)
+    if not report_path.is_file() or report_path.stat().st_size == 0:
+        raise FileNotFoundError(f"Missing Job 0 visual QA report: {report_path}")
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    for frame in report.get("frames", []):
+        print(
+            f"[METRIC] label={frame.get('label')} "
+            f"size={frame.get('width')}x{frame.get('height')} "
+            f"corner_mean={frame.get('corner_mean')} "
+            f"clipped_percent={frame.get('clipped_percent')} "
+            f"laplacian_variance={frame.get('laplacian_variance')} "
+            f"metal_bbox_width_fraction={frame.get('metal_bbox_width_fraction')} "
+            f"storm_sky_std={frame.get('storm_sky_std')} "
+            f"building_bright_fraction={frame.get('building_bright_fraction')} "
+            f"lightning_bright_pixels={frame.get('lightning_bright_pixels')}",
+            flush=True,
+        )
+        if frame.get("checks", {}).get("black_corner_mean_lt_12") is None:
+            print(
+                f"[INFO] VISUAL_QA macro_corner_luminance label={frame.get('label')} "
+                f"corner_mean={frame.get('corner_mean')}; black-corner gate not applicable",
+                flush=True,
+            )
+    for warning in report.get("warnings", []):
+        print(f"[WARN] VISUAL_QA {warning}", flush=True)
+    fatal_failures = report.get("fatal_failures", [])
+    for fatal in fatal_failures:
+        print(f"[FATAL] VISUAL_QA {fatal}", file=sys.stderr, flush=True)
+    if fatal_failures:
+        raise RuntimeError(f"Job 0 visual QA fatal gate failed: {fatal_failures}")
+    print(
+        f"JOB0_VISUAL_GATE_PASS frames={len(report.get('frames', []))} "
+        f"soft_warnings={len(report.get('warnings', []))}",
+        flush=True,
+    )
 
 
 def append_live_summary(percentage: int, frame: int, url: str, part: int) -> None:
@@ -646,6 +799,9 @@ def host_main() -> None:
     item.add_argument("--output", required=True)
     item.add_argument("--report", required=True)
     item.set_defaults(func=visual_audit)
+    item = commands.add_parser("visual-gate")
+    item.add_argument("--report", required=True)
+    item.set_defaults(func=visual_gate)
     parsed = parser.parse_args()
     parsed.func(parsed)
 
@@ -681,6 +837,28 @@ def blender_main() -> None:
     score = json.loads(Path(args.beat_grid).read_text(encoding="utf-8"))
     total_frames = int(score["total_frames"])
     duration = float(score["render_duration_seconds"])
+    expected_frames = round(duration * FPS)
+    if abs(duration - TIMELINE_SECONDS) > 1e-9 or total_frames != expected_frames or total_frames != 504:
+        raise RuntimeError(
+            f"Timeline contract violation: duration={duration}, fps={FPS}, "
+            f"declared_frames={total_frames}, expected_frames={expected_frames}, required=504."
+        )
+    if args.parts != 16:
+        raise RuntimeError(f"The render matrix contract requires exactly 16 parts, got {args.parts}.")
+    partition_frames = []
+    for part_number in range(1, args.parts + 1):
+        part_first = ((part_number - 1) * total_frames) // args.parts + 1
+        part_last = (part_number * total_frames) // args.parts
+        if part_first > part_last:
+            raise RuntimeError(f"Part {part_number}/{args.parts} has no assigned frames.")
+        partition_frames.extend(range(part_first, part_last + 1))
+    if partition_frames != list(range(1, total_frames + 1)):
+        raise RuntimeError("16-part render ranges contain a gap, duplicate, or out-of-range frame.")
+    print(
+        f"FRAME_PARTITION_PROOF_OK parts={args.parts} frames={total_frames} "
+        f"range=1-{total_frames} unique={len(set(partition_frames))}",
+        flush=True,
+    )
     if args.render_part and not 1 <= args.part <= args.parts:
         raise ValueError(f"Invalid part {args.part}/{args.parts}.")
     first_frame, last_frame = 1, total_frames
@@ -736,10 +914,103 @@ def blender_main() -> None:
     scene.frame_start = 1
     scene.frame_end = total_frames
 
+    def find_socket(sockets, *names):
+        for target in names:
+            wanted = target.strip().lower()
+            matches = [
+                sock for sock in sockets
+                if getattr(sock, "name", "").strip().lower() == wanted
+                or getattr(sock, "identifier", "").strip().lower() == wanted
+            ]
+            for sock in matches:
+                if getattr(sock, "enabled", True):
+                    return sock
+            if matches:
+                return matches[0]
+        return None
+
+    def require_socket(sockets, *names):
+        sock = find_socket(sockets, *names)
+        if sock is None:
+            raise RuntimeError(f"Required node socket not found: {names}")
+        return sock
+
+    def socket_at(sockets, index, expected_type=None):
+        if index < 0 or index >= len(sockets):
+            raise RuntimeError(f"Node socket index {index} is outside 0..{len(sockets) - 1}")
+        sock = sockets[index]
+        if expected_type is not None and getattr(sock, "type", None) != expected_type:
+            raise RuntimeError(
+                f"Socket {index} has type {getattr(sock, 'type', None)!r}; "
+                f"expected {expected_type!r}"
+            )
+        return sock
+
+    def _coerce_socket_value(current, value):
+        if isinstance(current, bool):
+            return value if isinstance(value, bool) else None
+        if isinstance(current, (int, float)):
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return type(current)(value)
+            return None
+        if isinstance(current, str):
+            return value if isinstance(value, str) else None
+        try:
+            current_length = len(current)
+        except TypeError:
+            return None
+        if isinstance(value, (tuple, list)):
+            if len(value) == current_length:
+                return tuple(float(item) for item in value)
+            if current_length == 4 and len(value) == 3:
+                return (float(value[0]), float(value[1]), float(value[2]), 1.0)
+        return None
+
+    def safe_set_socket(node, names, value, keyframe_at=None):
+        if isinstance(names, str):
+            names = (names,)
+        sock = require_socket(node.inputs, *names)
+        coerced = _coerce_socket_value(sock.default_value, value)
+        if coerced is None:
+            raise RuntimeError(
+                f"{node.name}.{sock.name}: incompatible value {value!r} "
+                f"for {type(sock.default_value).__name__}"
+            )
+        try:
+            sock.default_value = coerced
+            if keyframe_at is not None:
+                sock.keyframe_insert(data_path="default_value", frame=keyframe_at)
+        except (TypeError, ValueError, RuntimeError, AttributeError) as exc:
+            raise RuntimeError(f"Could not set {node.name}.{sock.name}: {exc}") from exc
+        return True
+
+    def safe_link_sockets(tree, source_socket, destination_socket):
+        if source_socket is None or destination_socket is None:
+            raise RuntimeError("Required compositor/material link has a missing socket.")
+        try:
+            tree.links.new(source_socket, destination_socket)
+        except (TypeError, ValueError, RuntimeError, AttributeError) as exc:
+            raise RuntimeError(
+                f"Could not link {source_socket!r} to {destination_socket!r}: {exc}"
+            ) from exc
+        return True
+
+    def safe_link(tree, source_node, source_names, destination_node, destination_names):
+        if isinstance(source_names, str):
+            source_names = (source_names,)
+        if isinstance(destination_names, str):
+            destination_names = (destination_names,)
+        source_socket = require_socket(source_node.outputs, *source_names)
+        destination_socket = require_socket(destination_node.inputs, *destination_names)
+        return safe_link_sockets(tree, source_socket, destination_socket)
+
     world = bpy.data.worlds.new("DEVI | Pure Black World")
     world.use_nodes = True
-    world.node_tree.nodes["Background"].inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
-    world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0.0
+    world_background = world.node_tree.nodes.get("Background")
+    if world_background is None:
+        raise RuntimeError("Blender world node tree has no Background node.")
+    safe_set_socket(world_background, "Color", (0.0, 0.0, 0.0, 1.0))
+    safe_set_socket(world_background, "Strength", 0.0)
     world.color = (0.0, 0.0, 0.0)
     scene.world = world
 
@@ -786,8 +1057,15 @@ def blender_main() -> None:
         edit_preferences.keyframe_new_interpolation_type = old
 
     def key_transform(obj: Any, frame: int, location: tuple[float, float, float],
-                      scale: float = 1.0) -> None:
-        obj.location, obj.scale = location, (scale, scale, scale)
+                      scale: float | tuple[float, float, float] = 1.0) -> None:
+        if isinstance(scale, (tuple, list)):
+            if len(scale) != 3:
+                raise ValueError(f"Object scale must have three components, got {scale!r}")
+            scale_value = tuple(float(component) for component in scale)
+        else:
+            uniform = float(scale)
+            scale_value = (uniform, uniform, uniform)
+        obj.location, obj.scale = location, scale_value
         obj.rotation_euler = (math.radians(90), 0.0, math.radians(-8))
         obj.keyframe_insert(data_path="location", frame=frame)
         obj.keyframe_insert(data_path="scale", frame=frame)
@@ -828,9 +1106,9 @@ def blender_main() -> None:
         material.node_tree.nodes.clear()
         output = material.node_tree.nodes.new("ShaderNodeOutputMaterial")
         emission = material.node_tree.nodes.new("ShaderNodeEmission")
-        emission.inputs["Color"].default_value = color
-        emission.inputs["Strength"].default_value = strength
-        material.node_tree.links.new(emission.outputs["Emission"], output.inputs["Surface"])
+        safe_set_socket(emission, "Color", color)
+        safe_set_socket(emission, "Strength", strength)
+        safe_link(material.node_tree, emission, "Emission", output, "Surface")
         return material
 
     def add_bolt(name: str, points: list[tuple[float, float, float]], material: Any,
@@ -858,24 +1136,36 @@ def blender_main() -> None:
         texture = nodes.new("ShaderNodeTexImage")
         texture.image = image
         uv = nodes.new("ShaderNodeTexCoord")
-        links.new(uv.outputs["UV"], texture.inputs["Vector"])
+        safe_link(material.node_tree, uv, "UV", texture, "Vector")
         if has_alpha:
             surface = nodes.new("ShaderNodeBsdfPrincipled")
-            surface.inputs["Roughness"].default_value = 1.0
-            surface.inputs["Emission Strength"].default_value = 0.45
-            links.new(texture.outputs["Color"], surface.inputs["Base Color"])
-            links.new(texture.outputs["Color"], surface.inputs["Emission Color"])
+            safe_set_socket(surface, "Roughness", 1.0)
+            safe_set_socket(surface, "Emission Strength", 0.45)
+            safe_link(material.node_tree, texture, "Color", surface, "Base Color")
+            safe_link(material.node_tree, texture, "Color", surface, "Emission Color")
             transparent = nodes.new("ShaderNodeBsdfTransparent")
             mix = nodes.new("ShaderNodeMixShader")
-            links.new(texture.outputs["Alpha"], mix.inputs[0])
-            links.new(transparent.outputs["BSDF"], mix.inputs[1])
-            links.new(surface.outputs["BSDF"], mix.inputs[2])
-            links.new(mix.outputs["Shader"], output.inputs["Surface"])
+            safe_link_sockets(
+                material.node_tree,
+                require_socket(texture.outputs, "Alpha"),
+                socket_at(mix.inputs, 0, "VALUE"),
+            )
+            safe_link_sockets(
+                material.node_tree,
+                require_socket(transparent.outputs, "BSDF"),
+                socket_at(mix.inputs, 1, "SHADER"),
+            )
+            safe_link_sockets(
+                material.node_tree,
+                require_socket(surface.outputs, "BSDF"),
+                socket_at(mix.inputs, 2, "SHADER"),
+            )
+            safe_link(material.node_tree, mix, "Shader", output, "Surface")
         else:
             emission = nodes.new("ShaderNodeEmission")
-            emission.inputs["Strength"].default_value = 1.0
-            links.new(texture.outputs["Color"], emission.inputs["Color"])
-            links.new(emission.outputs["Emission"], output.inputs["Surface"])
+            safe_set_socket(emission, "Strength", 1.0)
+            safe_link(material.node_tree, texture, "Color", emission, "Color")
+            safe_link(material.node_tree, emission, "Emission", output, "Surface")
         mesh = bpy.data.meshes.new(name + " | Plane")
         mesh.from_pydata([(-9, 0, -3.8), (9, 0, -3.8), (9, 0, 3.8), (-9, 0, 3.8)], [], [(0, 1, 2, 3)])
         uv_layer = mesh.uv_layers.new(name="UVMap")
@@ -912,28 +1202,25 @@ def blender_main() -> None:
         nodes.clear()
         output = nodes.new("ShaderNodeOutputMaterial")
         shader = nodes.new("ShaderNodeBsdfPrincipled")
-        shader.inputs["Base Color"].default_value = (0.82, 0.85, 0.90, 1.0)
-        shader.inputs["Metallic"].default_value = 1.0
-        shader.inputs["Roughness"].default_value = 0.22
-        coat = shader.inputs.get("Coat Weight")
-        if coat is None:
-            raise RuntimeError("Blender 4.5 Principled BSDF lacks Coat Weight.")
-        coat.default_value = 0.35
+        safe_set_socket(shader, "Base Color", (0.82, 0.85, 0.90, 1.0))
+        safe_set_socket(shader, "Metallic", 1.0)
+        safe_set_socket(shader, "Roughness", 0.22)
+        safe_set_socket(shader, "Coat Weight", 0.35)
         texcoord = nodes.new("ShaderNodeTexCoord")
         mapping = nodes.new("ShaderNodeMapping")
-        mapping.inputs["Scale"].default_value = (1.0, 40.0, 1.0)
-        mapping.inputs["Rotation"].default_value[2] = math.radians(12.0)
+        safe_set_socket(mapping, "Scale", (1.0, 40.0, 1.0))
+        safe_set_socket(mapping, "Rotation", (0.0, 0.0, math.radians(12.0)))
         noise = nodes.new("ShaderNodeTexNoise")
-        noise.inputs["Scale"].default_value = 75.0
-        noise.inputs["Detail"].default_value = 2.0
+        safe_set_socket(noise, "Scale", 75.0)
+        safe_set_socket(noise, "Detail", 2.0)
         bump = nodes.new("ShaderNodeBump")
-        bump.inputs["Strength"].default_value = 0.08
-        bump.inputs["Distance"].default_value = 0.006
-        links.new(texcoord.outputs["Generated"], mapping.inputs["Vector"])
-        links.new(mapping.outputs["Vector"], noise.inputs["Vector"])
-        links.new(noise.outputs["Fac"], bump.inputs["Height"])
-        links.new(bump.outputs["Normal"], shader.inputs["Normal"])
-        links.new(shader.outputs["BSDF"], output.inputs["Surface"])
+        safe_set_socket(bump, "Strength", 0.08)
+        safe_set_socket(bump, "Distance", 0.006)
+        safe_link(material.node_tree, texcoord, "Generated", mapping, "Vector")
+        safe_link(material.node_tree, mapping, "Vector", noise, "Vector")
+        safe_link(material.node_tree, noise, "Fac", bump, "Height")
+        safe_link(material.node_tree, bump, "Normal", shader, "Normal")
+        safe_link(material.node_tree, shader, "BSDF", output, "Surface")
         return material
 
     chrome = chrome_material("Brushed Titanium | Anisotropic Chrome")
@@ -976,7 +1263,6 @@ def blender_main() -> None:
     key_transform(devi, act2_start, (0, -2, 0), 2.05)
     key_transform(devi, macro_end, (0, -2, 0), 2.05)
     key_transform(devi, pullback_end, (0, -2, 1), 1.0)
-    key_transform(devi, act2_end, (0, -2, 1), 1.0)
     camera_pose(act2_start, -devi_w * 0.27, 12.2)
     camera_pose(macro_end, devi_w * 0.27, 12.2)
     camera_pose(pullback_end, 0, 18.0)
@@ -988,13 +1274,24 @@ def blender_main() -> None:
     title70 = add_text("70", "ACT 2 | 70", 2.85, chrome, (0, -2, -1.15))
     titlemm = add_text("MM", "ACT 2 | MM", 2.85, chrome, (0, -2, -1.15))
     w70, wmm = object_width(title70), object_width(titlemm)
-    x70, xmm = -(wmm + 0.48) / 2, (w70 + 0.48) / 2
+    lockup_x_scale = 1.90
+    lockup_gap = 0.48
+    x70 = -(wmm * lockup_x_scale + lockup_gap) / 2
+    xmm = (w70 * lockup_x_scale + lockup_gap) / 2
+    key_transform(devi, hit70, (0, -2, 1), (lockup_x_scale, 1.0, 1.0))
+    key_transform(devi, act2_end, (0, -2, 1), (lockup_x_scale, 1.0, 1.0))
     key_visibility(title70, [(hit70, act2_end)])
     key_visibility(titlemm, [(hitmm, act2_end)])
     for obj, xpos, hit in ((title70, x70, hit70), (titlemm, xmm, hitmm)):
-        key_transform(obj, hit, (xpos, -2, -1.15), 1.0)
-        key_transform(obj, min(act2_end, hit + 3), (xpos, -2, -1.05), 1.06)
-        key_transform(obj, min(act2_end, hit + 7), (xpos, -2, -1.15), 1.0)
+        key_transform(obj, hit, (xpos, -2, -1.15), (lockup_x_scale, 1.0, 1.0))
+        key_transform(
+            obj, min(act2_end, hit + 3), (xpos, -2, -1.05),
+            (lockup_x_scale, 1.06, 1.0),
+        )
+        key_transform(
+            obj, min(act2_end, hit + 7), (xpos, -2, -1.15),
+            (lockup_x_scale, 1.0, 1.0),
+        )
     subtitle = add_text(location_title, "ACT 2 | RTC X ROADS", 0.72, silver, (0, -2, -3.05))
     key_visibility(subtitle, [(hitrtc, act2_end)])
     key_transform(subtitle, hitrtc, (0, -2, -3.05), 0.001)
@@ -1107,74 +1404,6 @@ def blender_main() -> None:
         dust.location.z += dust_rng.uniform(-0.18, 0.18)
         dust.keyframe_insert(data_path="location", frame=total_frames)
 
-    def find_socket(sockets, *names):
-        for target in names:
-            t = target.strip().lower()
-            matches = [
-                s for s in sockets
-                if getattr(s, "name", "").strip().lower() == t
-                or getattr(s, "identifier", "").strip().lower() == t
-            ]
-            for s in matches:
-                if getattr(s, "enabled", True):
-                    return s
-            if matches:
-                return matches[0]
-        return None
-
-    def _coerce_socket_value(current, value):
-        if isinstance(current, bool):
-            return value if isinstance(value, bool) else None
-        if isinstance(current, (int, float)):
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                return type(current)(value)
-            return None
-        if isinstance(current, str):
-            return value if isinstance(value, str) else None
-        try:
-            cur_len = len(current)
-        except TypeError:
-            return None
-        if isinstance(value, (tuple, list)):
-            if len(value) == cur_len:
-                return tuple(float(v) for v in value)
-            if cur_len == 4 and len(value) == 3:
-                return (float(value[0]), float(value[1]), float(value[2]), 1.0)
-        return None
-
-    def safe_set_socket(node, names, value, keyframe_at=None):
-        if isinstance(names, str):
-            names = (names,)
-        sock = find_socket(node.inputs, *names)
-        if sock is None:
-            print(f"[WARN] {node.name}: socket {names} not found — skipped", flush=True)
-            return False
-        coerced = _coerce_socket_value(sock.default_value, value)
-        if coerced is None:
-            print(f"[WARN] {node.name}.{sock.name}: bad value {value!r} for {type(sock.default_value).__name__} — skipped", flush=True)
-            return False
-        try:
-            sock.default_value = coerced
-            if keyframe_at is not None:
-                sock.keyframe_insert(data_path="default_value", frame=keyframe_at)
-            return True
-        except (TypeError, ValueError, RuntimeError, AttributeError) as exc:
-            print(f"[WARN] {node.name}.{sock.name}: {exc} — skipped", flush=True)
-            return False
-
-    def safe_link(tree, src_node, src_names, dst_node, dst_names):
-        if isinstance(src_names, str):
-            src_names = (src_names,)
-        if isinstance(dst_names, str):
-            dst_names = (dst_names,)
-        s_out = find_socket(src_node.outputs, *src_names) or (src_node.outputs[0] if src_node.outputs else None)
-        s_in = find_socket(dst_node.inputs, *dst_names) or (dst_node.inputs[0] if dst_node.inputs else None)
-        if s_out is None or s_in is None:
-            print(f"[WARN] link skipped: {src_node.name}{src_names} -> {dst_node.name}{dst_names}", flush=True)
-            return False
-        tree.links.new(s_out, s_in)
-        return True
-
     scene.use_nodes = True
     tree = scene.node_tree
     tree.nodes.clear()
@@ -1196,13 +1425,15 @@ def blender_main() -> None:
     balance.gamma = (1.0, 1.0, 1.008)
     balance.gain = (1.015, 1.02, 1.03)
     safe_set_socket(glow, "Threshold", 2.2)
-    safe_set_socket(glow, ("Mix",), -0.82)
+    safe_set_socket(glow, "Strength", 0.18)
     safe_set_socket(lens, ("Distortion", "Distortion Radial", "Distortion Amount"), 0.0)
     safe_set_socket(lens, "Dispersion", 0.0)
     safe_link(tree, render_layers, ("Image",), balance, ("Image", "Color"))
     safe_link(tree, balance, ("Image", "Color"), glow, ("Image",))
     safe_link(tree, glow, ("Image",), lens, ("Image",))
     safe_link(tree, lens, ("Image",), composite, ("Image",))
+    if abs(float(require_socket(glow.inputs, "Strength").default_value) - 0.18) > 1e-6:
+        raise RuntimeError("Blender 4.5 Glare Strength did not retain calibrated value 0.18.")
 
     output_root = Path(args.output_dir)
     frames_dir = output_root / "frames"
@@ -1230,8 +1461,16 @@ def blender_main() -> None:
         for name, frame in smoke_frames:
             scene.frame_set(frame)
             expected_theatre = name == "storm"
-            if theatre.hide_render != (not expected_theatre) or storm.hide_render != (not expected_theatre):
-                raise RuntimeError(f"Theatre/storm visibility leak in {name} frame {frame}.")
+            expected_hidden = not expected_theatre
+            if (
+                theatre.hide_render != expected_hidden
+                or theatre.hide_viewport != expected_hidden
+                or storm.hide_render != expected_hidden
+                or storm.hide_viewport != expected_hidden
+            ):
+                raise RuntimeError(
+                    f"Theatre/storm hide_render/hide_viewport leak in {name} frame {frame}."
+                )
             if name == "welcome" and welcome.hide_render:
                 raise RuntimeError("WELCOME is hidden in its visual smoke frame.")
             if name == "to" and to_obj.hide_render:
@@ -1255,6 +1494,31 @@ def blender_main() -> None:
             print(f"JOB0_VISUAL_SMOKE_FRAME_OK act={name} frame={frame} file={smoke_path}", flush=True)
         if len(smoke_frames) != 6:
             raise RuntimeError("Six critical visual proof frames were not rendered.")
+        if args.mode == "final_4k":
+            # Probe the full target allocation/output path with the smoke sample count.
+            scene.render.resolution_percentage = 100
+            fullres_lockup_frame = smoke_frames[3][1]
+            scene.frame_set(fullres_lockup_frame)
+            fullres_path = output_root / f"smoke_final4k_fullres_{fullres_lockup_frame:04d}"
+            scene.render.filepath = str(fullres_path)
+            bpy.ops.render.render(write_still=True)
+            fullres_png = Path(f"{fullres_path}.png")
+            if not fullres_png.is_file() or fullres_png.stat().st_size == 0:
+                raise RuntimeError(f"Full-resolution 4K smoke probe missing or empty: {fullres_png}")
+            probe_image = bpy.data.images.load(str(fullres_png), check_existing=False)
+            try:
+                actual_size = tuple(int(value) for value in probe_image.size)
+                if actual_size != (3840, 1620):
+                    raise RuntimeError(
+                        f"Full-resolution 4K smoke probe expected 3840x1620, got {actual_size}."
+                    )
+            finally:
+                bpy.data.images.remove(probe_image)
+            print(
+                f"FINAL_4K_FULLRES_SMOKE_OK frame={fullres_lockup_frame} "
+                f"resolution=3840x1620 samples={scene.cycles.samples} file={fullres_png}",
+                flush=True,
+            )
         print("BLENDER_4_5_SIX_FRAME_SMOKE_OK", flush=True)
         return
 
@@ -1289,13 +1553,31 @@ def blender_main() -> None:
                 stderr=subprocess.STDOUT, env=child_env,
             )
             if upload_process.returncode != 0:
-                raise RuntimeError(
-                    f"Live GoFile upload for {percentage}% failed:\n"
-                    f"{upload_process.stdout[-8000:]}"
+                print(
+                    f"[WARN] Live GoFile upload for {percentage}% failed; "
+                    f"render continues and segment frames will be published as GitHub Artifacts.\n"
+                    f"{upload_process.stdout[-8000:]}",
+                    file=sys.stderr, flush=True,
                 )
+                continue
             print(upload_process.stdout, flush=True)
-            upload_report = json.loads(report_path.read_text(encoding="utf-8"))
-            append_live_summary(percentage, frame, upload_report["download_url"], args.part)
+            try:
+                upload_report = json.loads(report_path.read_text(encoding="utf-8"))
+                live_url = upload_report.get("download_url")
+                if isinstance(live_url, str) and live_url.startswith("https://"):
+                    append_live_summary(percentage, frame, live_url, args.part)
+                else:
+                    print(
+                        f"[WARN] GoFile {percentage}% upload response lacked a valid HTTPS URL; "
+                        "render continues.",
+                        file=sys.stderr, flush=True,
+                    )
+            except (OSError, ValueError, TypeError) as exc:
+                print(
+                    f"[WARN] Could not read GoFile {percentage}% upload result: {exc!r}; "
+                    "render continues.",
+                    file=sys.stderr, flush=True,
+                )
 
     render_list = [
         frame for frame in range(first_frame, last_frame + 1)

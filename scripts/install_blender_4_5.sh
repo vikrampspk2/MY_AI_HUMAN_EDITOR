@@ -57,7 +57,7 @@ if grep -q "not found" /tmp/blender-ldd.txt; then
 fi
 echo "BLENDER_LDD_OK: no unresolved shared libraries."
 
-BLENDER_VERSION="$(/tmp/blender/blender --version | head -n 1)"
+BLENDER_VERSION="$(/tmp/blender/blender --python-exit-code 1 --version | head -n 1)"
 echo "BLENDER_VERSION=$BLENDER_VERSION"
 grep -Eq '^Blender 4\.5\.' <<< "$BLENDER_VERSION"
 echo "BLENDER_INSTALL_OK=/tmp/blender/blender"

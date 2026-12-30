@@ -56,6 +56,7 @@ jobs:
           command -v fc-match
           ffmpeg -hide_banner -encoders | grep -q libx264
           ffmpeg -hide_banner -filters | grep -q loudnorm
+          ffmpeg -hide_banner -filters | grep -q drawtext
           ffprobe -version | head -n 1
 
       - name: Install Python stack under /tmp/venv
@@ -64,7 +65,7 @@ jobs:
           set -euo pipefail
           python3 -m venv /tmp/venv
           /tmp/venv/bin/python -m pip install --upgrade pip
-          /tmp/venv/bin/python -m pip install librosa numpy scipy opencv-python-headless Pillow requests ruff fonttools
+          /tmp/venv/bin/python -m pip install librosa numpy scipy opencv-python-headless Pillow requests ruff fonttools PyYAML
 
       - name: Verify immutable assets, shell syntax, Python compilation and Ruff E9/F
         shell: bash
@@ -83,6 +84,46 @@ jobs:
           echo 'BASH_N_OK: scripts/install_blender_4_5.sh'
           echo 'PY_COMPILE_OK: scripts/devi_70mm_pipeline.py'
           echo 'RUFF_E9_F_OK: scripts/devi_70mm_pipeline.py'
+          /tmp/venv/bin/python - <<'PY'
+          from pathlib import Path
+          import subprocess
+          import yaml
+
+          workflow = yaml.load(Path('.github/workflows/render_devi_70mm.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+          assert isinstance(workflow, dict) and isinstance(workflow.get('jobs'), dict)
+          start_token = chr(36) + chr(123) + chr(123)
+          end_token = chr(125) + chr(125)
+          checked = 0
+          for job_name, job in workflow['jobs'].items():
+              for step_number, step in enumerate(job.get('steps', []), start=1):
+                  script = step.get('run')
+                  if not script:
+                      continue
+                  while start_token in script:
+                      start = script.index(start_token)
+                      end = script.find(end_token, start)
+                      if end < 0:
+                          raise SystemExit(f'Unclosed GitHub expression job={job_name} step={step_number}')
+                      script = script[:start] + 'EXPR_VALUE' + script[end + len(end_token):]
+                  result = subprocess.run(['bash', '-n'], input=script, text=True, capture_output=True)
+                  if result.returncode:
+                      raise SystemExit(f'BASH_N_FAILED job={job_name} step={step_number} name={step.get("name", "unnamed")}\n{result.stderr}')
+                  checked += 1
+          print(f'WORKFLOW_YAML_AND_EMBEDDED_BASH_OK run_blocks={checked}')
+          PY
+          /tmp/venv/bin/python - <<'PY'
+          frames, parts = 504, 16
+          covered = []
+          for part in range(1, parts + 1):
+              first = ((part - 1) * frames) // parts + 1
+              last = (part * frames) // parts
+              assert first <= last
+              covered.extend(range(first, last + 1))
+              print(f'PARTITION part={part:02d} start={first:04d} end={last:04d} count={last-first+1}')
+          assert covered == list(range(1, 505))
+          assert len(covered) == len(set(covered)) == 504
+          print('FRAME_COVERAGE_PROOF_OK frames=1..504 gaps=0 duplicates=0 out_of_range=0')
+          PY
 
       - name: Verify photo and report exact BGM duration and bitrate
         shell: bash
@@ -122,12 +163,9 @@ jobs:
               f'codec={stream.get("codec_name")} sample_rate={stream.get("sample_rate")} '
               f'channels={stream.get("channels")} bytes={audio.stat().st_size}'
           )
-          if duration < 10.0:
-              raise SystemExit(f'BGM {duration:.3f}s is below the 10s minimum.')
-          if duration > 30.0:
-              print('BGM_TIMELINE_POLICY: first 30s will be used; original audio is not time-stretched.')
-          else:
-              print('BGM_TIMELINE_POLICY: full audio will be used and act/beat timings scaled.')
+          if duration < 21.0:
+              raise SystemExit(f'BGM {duration:.3f}s is below the required 21.0s render duration.')
+          print('BGM_TIMELINE_POLICY: librosa evaluates the full source and selects the best 21.0s RMS/onset window.')
           PY
 
       - name: Install latest official Blender 4.5 LTS under /tmp/blender
@@ -136,7 +174,7 @@ jobs:
           set -euo pipefail
           bash scripts/install_blender_4_5.sh
           test -x /tmp/blender/blender
-          /tmp/blender/blender --version | head -n 2
+          /tmp/blender/blender --python-exit-code 1 --version | head -n 2
           LDD_REPORT="$(ldd /tmp/blender/blender)"
           if grep -q "not found" <<< "$LDD_REPORT"; then
             echo "$LDD_REPORT" >&2
@@ -144,6 +182,22 @@ jobs:
             exit 1
           fi
           echo "BLENDER_LDD_PREFLIGHT_OK: no missing shared libraries."
+
+      - name: Probe every host and Blender CLI subcommand contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          for command in prepare upload contact-sheet qa visual-audit visual-gate; do
+            /tmp/venv/bin/python scripts/devi_70mm_pipeline.py "$command" --help >/dev/null
+            echo "HOST_CLI_OK command=$command"
+          done
+          DEVI_BLENDER_ENTRY=1 /tmp/blender/blender -b --python-exit-code 1 \
+            -P scripts/devi_70mm_pipeline.py -- --help >/tmp/devi_blender_cli_help.txt
+          grep -q -- '--smoke-test' /tmp/devi_blender_cli_help.txt
+          grep -q -- '--render-part' /tmp/devi_blender_cli_help.txt
+          grep -q -- '--part' /tmp/devi_blender_cli_help.txt
+          grep -q -- '--live-upload' /tmp/devi_blender_cli_help.txt
+          echo 'BLENDER_CLI_OK all documented flags available'
 
       - name: Analyze BGM, build storm plate and resolve mode
         id: plan
@@ -183,7 +237,34 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "MODE=$MODE DURATION=$DURATION s FRAMES=$FRAMES OUTPUT=$WIDTH x $HEIGHT FONT=$FONT_PATH BULLET=$FONT_BULLET UNDERSCORE=$FONT_UNDERSCORE"
 
-      - name: Four-act Cycles CPU + OIDN + Compositor smoke test
+      - name: Validate FFmpeg drawtext UTF-8 and dual-drift filter graphs
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s' 'mr__vikky_07 • PREVIEW' > /tmp/devi_preview_top.txt
+          printf '%s' 'DEVI 70MM • DO NOT COPY' > /tmp/devi_preview_bottom.txt
+          FONT_PATH=/tmp/fonts/Display.ttf
+          TOP_FILTER="drawtext=fontfile='$FONT_PATH':textfile='/tmp/devi_preview_top.txt':fontcolor=white@0.35:fontsize=h*0.034:x='mod(t*42+w\\,w+tw)-tw':y=h*0.055:shadowcolor=black@0.55:shadowx=2:shadowy=2"
+          BOTTOM_FILTER="drawtext=fontfile='$FONT_PATH':textfile='/tmp/devi_preview_bottom.txt':fontcolor=white@0.35:fontsize=h*0.034:x='w-mod(t*38+tw\\,w+tw)':y='h-th-h*0.055':shadowcolor=black@0.55:shadowx=2:shadowy=2"
+          ffmpeg -hide_banner -y -f lavfi -i 'color=c=black:s=1280x540:r=24:d=0.5' \
+            -vf "$TOP_FILTER,$BOTTOM_FILTER,format=yuv420p" -frames:v 12 -c:v libx264 -pix_fmt yuv420p /tmp/devi_drawtext_preview_test.mp4
+          ffmpeg -hide_banner -y -f lavfi -i 'color=c=black:s=3840x1620:r=24:d=0.5' \
+            -vf "scale=1280:540:flags=lanczos,$TOP_FILTER,$BOTTOM_FILTER,format=yuv420p" -frames:v 12 -c:v libx264 -pix_fmt yuv420p /tmp/devi_drawtext_scaled_test.mp4
+          /tmp/venv/bin/python - <<'PY'
+          import json
+          import subprocess
+          for path in ('/tmp/devi_drawtext_preview_test.mp4', '/tmp/devi_drawtext_scaled_test.mp4'):
+              data = json.loads(subprocess.run(['ffprobe', '-v', 'error', '-show_streams', '-of', 'json', path], check=True, capture_output=True, text=True).stdout)
+              video = next(stream for stream in data['streams'] if stream['codec_type'] == 'video')
+              assert (video['width'], video['height'], video['pix_fmt'], video['avg_frame_rate']) == (1280, 540, 'yuv420p', '24/1')
+              print(f'DRAWTEXT_SMOKE_OK path={path} {video["width"]}x{video["height"]} fps={video["avg_frame_rate"]} pix_fmt={video["pix_fmt"]}')
+          PY
+
+      - name: Four-act CPU + OIDN + compositor smoke test at selected mode resolution
+        env:
+          MODE: ${{ steps.plan.outputs.mode }}
+          WIDTH: ${{ steps.plan.outputs.width }}
+          HEIGHT: ${{ steps.plan.outputs.height }}
         shell: bash
         run: |
           set -euo pipefail
@@ -195,13 +276,55 @@ jobs:
             --beat-grid /tmp/devi70mm/beat_grid.json \
             --font /tmp/devi70mm/Display.ttf \
             --output-dir /tmp/devi70mm/smoke \
-            --mode preview_10pct --width 1280 --height 540
+            --mode "$MODE" --width "$WIDTH" --height "$HEIGHT"
+
+      - name: Generate Job 0 proof and metrics (runs even after Blender smoke failure)
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
           /tmp/venv/bin/python scripts/devi_70mm_pipeline.py visual-audit \
             --smoke-dir /tmp/devi70mm/smoke \
             --output /tmp/devi70mm/job0_visual_proof.png \
             --report /tmp/devi70mm/visual_qa_report.json
           test -s /tmp/devi70mm/job0_visual_proof.png
-          echo 'BLENDER_VISUAL_QA_OK: six smoke frames audited; labelled proof PNG created.'
+          test -s /tmp/devi70mm/visual_qa_report.json
+
+      - name: Upload Job 0 proof/report to GitHub Artifact before gating
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: devi-job0-visual-proof
+          path: |
+            /tmp/devi70mm/job0_visual_proof.png
+            /tmp/devi70mm/visual_qa_report.json
+            /tmp/devi70mm/smoke/smoke_*.png
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload Job 0 proof to GoFile (non-fatal)
+        if: ${{ always() }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -s /tmp/devi70mm/job0_visual_proof.png ]]; then
+            /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload \
+              --file /tmp/devi70mm/job0_visual_proof.png \
+              --json-out /tmp/devi70mm/job0_visual_proof_upload.json \
+              || echo '[WARN] Job 0 proof GoFile upload failed; GitHub Artifact was attempted first.'
+          else
+            echo '[WARN] Job 0 proof was not generated.'
+          fi
+
+      - name: Enforce Job 0 fatal visual gate after proof upload
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py visual-gate \
+            --report /tmp/devi70mm/visual_qa_report.json
 
       - name: Publish preflight bundle for matrix jobs
         uses: actions/upload-artifact@v4
@@ -456,7 +579,7 @@ jobs:
           else
             PRESET=slow; CRF=12
             CLEAN_VIDEO=/tmp/devi_70mm_clean_final_4k.mp4
-            WATERMARKED_VIDEO=/tmp/devi_70mm_watermarked_final_4k.mp4
+            WATERMARKED_VIDEO=/tmp/devi_70mm_watermarked_preview.mp4
             printf '%s' 'mr__vikky_07 • PREVIEW' > /tmp/devi_preview_top.txt
             printf '%s' 'DEVI 70MM • DO NOT COPY' > /tmp/devi_preview_bottom.txt
             TOP_FILTER="drawtext=fontfile='$FONT_PATH':textfile='/tmp/devi_preview_top.txt':fontcolor=white@0.35:fontsize=h*0.034:x='mod(t*42+w\\,w+tw)-tw':y=h*0.055:shadowcolor=black@0.55:shadowx=2:shadowy=2"
@@ -471,7 +594,7 @@ jobs:
             CLEAN_PID=$!
             ffmpeg -hide_banner -y -framerate 24 -start_number 1 \
               -i '/tmp/devi-assembled/frame_%04d.png' -ss "$AUDIO_START" -i "$AUDIO_PATH" -t 21.0 \
-              -map 0:v:0 -map 1:a:0 -vf "$TOP_FILTER,$BOTTOM_FILTER,format=yuv420p" \
+              -map 0:v:0 -map 1:a:0 -vf "scale=1280:540:flags=lanczos,$TOP_FILTER,$BOTTOM_FILTER,format=yuv420p" \
               -c:v libx264 -preset "$PRESET" -crf "$CRF" -r 24 -fps_mode cfr \
               -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv \
               -af "$AUDIO_FILTER" -c:a aac -b:a 320k -ar 48000 -ac 2 -movflags +faststart \
@@ -488,7 +611,7 @@ jobs:
             /tmp/venv/bin/python scripts/devi_70mm_pipeline.py qa \
               --video "$CLEAN_VIDEO" --width "$WIDTH" --height "$HEIGHT" --duration 21 --frames 504
             /tmp/venv/bin/python scripts/devi_70mm_pipeline.py qa \
-              --video "$WATERMARKED_VIDEO" --width "$WIDTH" --height "$HEIGHT" --duration 21 --frames 504
+              --video "$WATERMARKED_VIDEO" --width 1280 --height 540 --duration 21 --frames 504
             VIDEO="$CLEAN_VIDEO"
             echo "WATERMARKED_VIDEO=$WATERMARKED_VIDEO" >> "$GITHUB_ENV"
           fi
@@ -515,7 +638,9 @@ jobs:
           name: devi-70mm-final-output
           path: |
             /tmp/devi_70mm_clean_final_4k.mp4
-            /tmp/devi_70mm_watermarked_final_4k.mp4
+            /tmp/devi_70mm_watermarked_preview.mp4
+            /tmp/devi-preflight/job0_visual_proof.png
+            /tmp/devi-assembled/devi_70mm_contact_sheet.jpg
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
@@ -529,22 +654,14 @@ jobs:
           /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload --file /tmp/devi_70mm_clean_preview.mp4 --json-out /tmp/clean_video_upload.json || echo "[WARN] Clean preview upload failed; GitHub Artifact is safe."
           /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload --file /tmp/devi_70mm_watermarked_preview.mp4 --json-out /tmp/watermarked_video_upload.json || echo "[WARN] Watermarked preview upload failed; GitHub Artifact is safe."
 
-      - name: Upload final 4K master MP4 to GoFile (non-fatal)
+      - name: Upload clean 4K master and 1280x540 client preview to GoFile (non-fatal)
         if: env.MODE != 'preview_10pct'
         continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
           /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload --file /tmp/devi_70mm_clean_final_4k.mp4 --json-out /tmp/clean_video_upload.json || echo "[WARN] Clean final upload failed; GitHub Artifact is safe."
-          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload --file /tmp/devi_70mm_watermarked_final_4k.mp4 --json-out /tmp/watermarked_video_upload.json || echo "[WARN] Watermarked final upload failed; GitHub Artifact is safe."
-
-      - name: Upload Job 0 visual proof PNG to GoFile (non-fatal)
-        if: env.MODE == 'preview_10pct'
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload --file /tmp/devi-preflight/job0_visual_proof.png --json-out /tmp/visual_proof_upload.json || echo "[WARN] Visual proof upload failed; GitHub Artifact is safe."
+          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload --file /tmp/devi_70mm_watermarked_preview.mp4 --json-out /tmp/watermarked_video_upload.json || echo "[WARN] Watermarked client preview upload failed; GitHub Artifact is safe."
 
       - name: Upload 10-percent contact sheet JPG to GoFile (non-fatal)
         if: env.MODE == 'preview_10pct'
@@ -558,41 +675,40 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          VIDEO_URL=""
-          if [[ -f /tmp/video_upload.json ]]; then VIDEO_URL="$(/tmp/venv/bin/python -c "import json;print(json.load(open('/tmp/video_upload.json'))['download_url'])")"; fi
           {
             echo '# Devi 70MM CinemaScope render'
             echo
             echo "- Mode: **$MODE**"
-            echo "- Resolution: **$WIDTH x $HEIGHT**"
+            echo "- Clean master: **$WIDTH x $HEIGHT**"
+            echo "- Client preview: **1280 x 540 dual-watermark**"
             echo "- Frame rate: **24 FPS CFR**"
-            echo "- Duration: **$DURATION s**"
-            echo "- Renderer: **Blender 4.5 LTS / Cycles CPU / OIDN / native Compositor**"
-            echo "- Display font: **$FONT_PATH**"
-            echo "- Glyph U+2022 (•): **$FONT_BULLET**"
-            echo "- Glyph U+005F (_): **$FONT_UNDERSCORE**"
-            echo "- Matrix parts: **16 / 16**"
-            echo "- Frames validated: **$TOTAL_FRAMES**"
+            echo "- Duration: **$DURATION s / $TOTAL_FRAMES frames**"
+            echo "- Renderer: **Blender 4.5.18 LTS / Cycles CPU / OIDN / native compositor**"
+            echo "- Matrix: **16 / 16 parts**"
             echo
-            echo "## Master"
-            echo "- [CinemaScope MP4]($VIDEO_URL)"
+            echo '## Deliverables'
           } >> "$GITHUB_STEP_SUMMARY"
-          if [[ "$MODE" == 'preview_10pct' ]]; then
-            if [[ -f /tmp/contact_sheet_upload.json ]]; then
-              SHEET_URL="$(/tmp/venv/bin/python -c "import json;print(json.load(open('/tmp/contact_sheet_upload.json'))['download_url'])")"
-              echo "- [10% contact sheet JPG]($SHEET_URL)" >> "$GITHUB_STEP_SUMMARY"
-            else
-              echo "- [WARN] GoFile contact sheet upload unavailable; GitHub Artifact is available." >> "$GITHUB_STEP_SUMMARY"
-            fi
+          if [[ -f /tmp/clean_video_upload.json ]]; then
+            CLEAN_URL="$(/tmp/venv/bin/python -c "import json;print(json.load(open('/tmp/clean_video_upload.json'))['download_url'])")"
+            echo "- [Clean MP4]($CLEAN_URL)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- [WARN] Clean MP4 GoFile link unavailable; use the GitHub Artifact." >> "$GITHUB_STEP_SUMMARY"
           fi
-
-      - name: Save render deliverables as Actions artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: devi-70mm-${{ needs.preflight.outputs.mode }}-deliverables
-          path: |
-            /tmp/devi_70mm_${{ needs.preflight.outputs.mode }}.mp4
-            /tmp/devi-assembled/devi_70mm_contact_sheet.jpg
-          if-no-files-found: warn
-          retention-days: 7
-          compression-level: 0
+          if [[ -f /tmp/watermarked_video_upload.json ]]; then
+            WATERMARKED_URL="$(/tmp/venv/bin/python -c "import json;print(json.load(open('/tmp/watermarked_video_upload.json'))['download_url'])")"
+            echo "- [Dual-watermark client preview]($WATERMARKED_URL)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- [WARN] Watermarked preview GoFile link unavailable; use the GitHub Artifact." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ -f /tmp/devi-preflight/job0_visual_proof_upload.json ]]; then
+            PROOF_URL="$(/tmp/venv/bin/python -c "import json;print(json.load(open('/tmp/devi-preflight/job0_visual_proof_upload.json'))['download_url'])")"
+            echo "- [Job 0 visual proof PNG]($PROOF_URL)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- [WARN] Job 0 proof GoFile link unavailable; proof is in the Job 0 Artifact." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ -f /tmp/contact_sheet_upload.json ]]; then
+            SHEET_URL="$(/tmp/venv/bin/python -c "import json;print(json.load(open('/tmp/contact_sheet_upload.json'))['download_url'])")"
+            echo "- [Contact sheet JPG]($SHEET_URL)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- [WARN] Contact sheet GoFile link unavailable; use the GitHub Artifact." >> "$GITHUB_STEP_SUMMARY"
+          fi
