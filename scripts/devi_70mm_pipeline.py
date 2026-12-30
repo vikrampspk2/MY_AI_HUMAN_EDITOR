@@ -6,14 +6,16 @@ installed tools, caches, frames and output files are placed under /tmp.
 from __future__ import annotations
 
 import argparse
+from io import BytesIO
 import json
+import re
 import math
 import os
 import random
+import struct
 import subprocess
 import sys
 import time
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,7 @@ GOFILE_ENDPOINTS = (
     "https://upload-eu-par.gofile.io/uploadfile",
     "https://upload-na-nyc.gofile.io/uploadfile",
     "https://upload-ap-sgp.gofile.io/uploadfile",
+    "https://upload-na-phx.gofile.io/uploadfile",
 )
 
 
@@ -41,12 +44,12 @@ def run_checked(args: list[str], timeout: int = 300) -> str:
     return result.stdout
 
 
-def probe(path: Path) -> dict[str, Any]:
-    raw = run_checked([
-        "ffprobe", "-v", "error", "-show_format", "-show_streams",
-        "-of", "json", str(path),
-    ])
-    return json.loads(raw)
+def probe(path: Path, count_frames: bool = False) -> dict[str, Any]:
+    command_args = ["ffprobe", "-v", "error"]
+    if count_frames:
+        command_args.append("-count_frames")
+    command_args.extend(["-show_format", "-show_streams", "-of", "json", str(path)])
+    return json.loads(run_checked(command_args))
 
 
 def audio_metadata(audio_path: Path) -> dict[str, Any]:
@@ -114,22 +117,120 @@ def verify_image(image_path: Path) -> dict[str, Any]:
     return info
 
 
-def fetch_font() -> Path:
+def inspect_font_glyphs(font_bytes: bytes) -> dict[str, bool]:
+    from fontTools.ttLib import TTFont
+
+    font = TTFont(BytesIO(font_bytes), lazy=True)
+    try:
+        codepoints: set[int] = set()
+        for table in font["cmap"].tables:
+            if table.isUnicode():
+                codepoints.update(table.cmap.keys())
+        return {"bullet": 0x2022 in codepoints, "underscore": 0x005F in codepoints}
+    finally:
+        font.close()
+
+
+def valid_font_payload(payload: bytes) -> bool:
+    return payload.startswith((b"\x00\x01\x00\x00", b"OTTO", b"true"))
+
+
+def fetch_font() -> dict[str, Any]:
+    import requests
+    from fontTools.ttLib import TTLibError
+
     font_dir = Path("/tmp/fonts")
     font_dir.mkdir(parents=True, exist_ok=True)
-    target = font_dir / "Anton.ttf"
-    url = (
-        "https://raw.githubusercontent.com/google/fonts/main/ofl/anton/"
-        "Anton%5Bwdth%2Cwght%5D.ttf"
+    target = font_dir / "Display.ttf"
+    legacy_agent = "curl/7.68.0"
+    families = ("Anton", "Bebas+Neue", "Oswald:wght@700")
+    remembered: tuple[bytes, str, dict[str, bool]] | None = None
+
+    for family in families:
+        css_url = f"https://fonts.googleapis.com/css2?family={family}"
+        try:
+            css_response = requests.get(
+                css_url, headers={"User-Agent": legacy_agent}, timeout=(20, 45)
+            )
+            if css_response.status_code != 200:
+                print(f"FONT_CSS_SKIP family={family} http={css_response.status_code}")
+                continue
+            urls = list(dict.fromkeys(
+                re.findall(r"url\((?:['\"])?(https?://[^)'\"\s]+)", css_response.text)
+            ))
+        except requests.RequestException as exc:
+            print(f"FONT_CSS_ERROR family={family} error={exc!r}")
+            continue
+
+        for index, url in enumerate(urls, start=1):
+            try:
+                response = requests.get(
+                    url, headers={"User-Agent": legacy_agent}, timeout=(20, 90)
+                )
+                if response.status_code != 200:
+                    print(
+                        f"FONT_FILE_SKIP family={family} candidate={index} "
+                        f"http={response.status_code}"
+                    )
+                    continue
+                payload = response.content
+                if not valid_font_payload(payload):
+                    print(f"FONT_FILE_SKIP family={family} candidate={index} reason=bad_magic")
+                    continue
+                glyphs = inspect_font_glyphs(payload)
+                if not glyphs["underscore"]:
+                    print(f"FONT_FILE_SKIP family={family} candidate={index} reason=no_underscore")
+                    continue
+                if glyphs["bullet"]:
+                    target.write_bytes(payload)
+                    report = {
+                        "path": str(target), "family": family, "source_url": url,
+                        "http_status": response.status_code, "glyphs": glyphs,
+                        "fallback": False, "bytes": len(payload),
+                    }
+                    print(f"FONT_READY {json.dumps(report)}")
+                    return report
+                if remembered is None:
+                    remembered = (payload, url, glyphs)
+            except (requests.RequestException, OSError, ValueError, RuntimeError, TTLibError, struct.error, KeyError, EOFError) as exc:
+                print(f"FONT_FILE_ERROR family={family} candidate={index} error={exc!r}")
+
+    if remembered is not None:
+        payload, url, glyphs = remembered
+        target.write_bytes(payload)
+        report = {
+            "path": str(target), "family": "Google Fonts fallback (bullet unavailable)",
+            "source_url": url, "http_status": 200, "glyphs": glyphs,
+            "fallback": False, "bytes": len(payload),
+        }
+        print(f"FONT_READY {json.dumps(report)}")
+        return report
+
+    match = subprocess.run(
+        ["fc-match", "-f", "%{file}\\n", "DejaVu Sans Condensed:style=Bold"],
+        check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        timeout=30,
     )
-    request = urllib.request.Request(url, headers={"User-Agent": "Devi70mm-Renderer/1.0"})
-    with urllib.request.urlopen(request, timeout=60) as response:
-        payload = response.read()
-    if not payload.startswith((b"\x00\x01\x00\x00", b"OTTO")):
-        raise RuntimeError("Downloaded Anton font is not a valid TTF/OTF file.")
+    matched = match.stdout.strip().splitlines()
+    system_path = Path(matched[0]) if match.returncode == 0 and matched else None
+    if system_path is None or not system_path.is_file():
+        raise RuntimeError(
+            "All Google Fonts downloads failed and fc-match did not return an existing system font."
+        )
+    payload = system_path.read_bytes()
+    if not valid_font_payload(payload):
+        raise RuntimeError(f"fc-match returned an invalid font file: {system_path}")
+    glyphs = inspect_font_glyphs(payload)
+    if not glyphs["underscore"]:
+        raise RuntimeError(f"System fallback font has no underscore glyph: {system_path}")
     target.write_bytes(payload)
-    print(f"FONT_READY path={target} bytes={target.stat().st_size}")
-    return target
+    report = {
+        "path": str(target), "family": "fc-match system fallback",
+        "system_source_path": str(system_path), "glyphs": glyphs,
+        "fallback": True, "bytes": len(payload),
+    }
+    print(f"FONT_SYSTEM_FALLBACK {json.dumps(report)}")
+    return report
 
 
 def analyse_bgm(audio_path: Path, source_info: dict[str, Any]) -> dict[str, Any]:
@@ -285,14 +386,20 @@ def prepare(args: argparse.Namespace) -> None:
     audio_info = audio_metadata(Path(args.audio))
     score = analyse_bgm(Path(args.audio), audio_info)
     plate_info = create_storm_plate(Path(args.image), output_dir / "theatre_storm.png")
-    font = fetch_font()
+    font_info = fetch_font()
+    score["font_glyphs"] = font_info["glyphs"]
+    score["location_title"] = (
+        "RTC X ROADS • HYDERABAD"
+        if font_info["glyphs"]["bullet"]
+        else "RTC X ROADS | HYDERABAD"
+    )
     (output_dir / "beat_grid.json").write_text(
         json.dumps(score, indent=2) + "\n", encoding="utf-8"
     )
     report = {
         "state": "INPUTS_READY", "image": image_info, "audio": audio_info,
         "music_analysis": score, "theatre_plate": plate_info,
-        "font": {"path": str(font), "bytes": font.stat().st_size},
+        "font": font_info,
         "source_assets_modified": False,
     }
     (output_dir / "preflight_report.json").write_text(
@@ -323,11 +430,17 @@ def upload_file(path: Path) -> tuple[str, str]:
                         files={"file": (path.name, source, "application/octet-stream")},
                         timeout=(45, 1800),
                     )
-                response.raise_for_status()
+                if response.status_code != 200:
+                    raise RuntimeError(
+                        f"GoFile HTTP status was {response.status_code}, expected 200."
+                    )
                 payload = response.json()
-                link = payload.get("data", {}).get("downloadPage")
-                if payload.get("status") != "ok" or not link:
-                    raise RuntimeError(f"GoFile rejected upload: {payload}")
+                if not isinstance(payload, dict):
+                    raise RuntimeError(f"GoFile returned non-object JSON: {payload!r}")
+                data = payload.get("data")
+                link = data.get("downloadPage") if isinstance(data, dict) else None
+                if payload.get("status") != "ok" or not isinstance(link, str) or not link.startswith("https://"):
+                    raise RuntimeError(f"GoFile rejected upload or omitted data.downloadPage: {payload}")
                 print(f"GOFILE_UPLOAD_OK endpoint={endpoint} file={path.name} link={link}")
                 return str(link), endpoint
             except (requests.RequestException, ValueError, OSError, RuntimeError) as exc:
@@ -357,10 +470,7 @@ def contact_sheet(args: argparse.Namespace) -> None:
     rows = math.ceil(len(key_map) / columns)
     sheet = Image.new("RGB", (columns * tile_w, rows * (tile_h + label_h)), (4, 7, 12))
     draw = ImageDraw.Draw(sheet)
-    try:
-        font = ImageFont.truetype("/tmp/fonts/Anton.ttf", 22)
-    except OSError:
-        font = ImageFont.load_default()
+    font = ImageFont.load_default()
     for index, (frame, percentage) in enumerate(sorted(key_map.items(), key=lambda pair: pair[1])):
         path = frames_dir / f"frame_{frame:04d}.png"
         if not path.is_file():
@@ -384,7 +494,7 @@ def contact_sheet(args: argparse.Namespace) -> None:
 
 
 def qa_video(args: argparse.Namespace) -> None:
-    metadata = probe(Path(args.video))
+    metadata = probe(Path(args.video), count_frames=True)
     streams = metadata.get("streams", [])
     video = next((item for item in streams if item.get("codec_type") == "video"), None)
     audio = next((item for item in streams if item.get("codec_type") == "audio"), None)
@@ -393,7 +503,9 @@ def qa_video(args: argparse.Namespace) -> None:
     checks = {
         "resolution": (int(video.get("width", 0)), int(video.get("height", 0))) == (args.width, args.height),
         "fps": video.get("avg_frame_rate") == "24/1",
+        "frame_count": int(video.get("nb_read_frames") or video.get("nb_frames") or -1) == args.frames,
         "pixel_format": video.get("pix_fmt") == "yuv420p",
+        "color_range_tv": video.get("color_range") == "tv",
         "h264": video.get("codec_name") == "h264",
         "bt709_primaries": video.get("color_primaries") == "bt709",
         "bt709_transfer": video.get("color_transfer") == "bt709",
@@ -412,6 +524,8 @@ def qa_video(args: argparse.Namespace) -> None:
         "video_duration_seconds": video_duration,
         "audio_duration_seconds": audio_duration,
         "expected_duration_seconds": args.duration,
+        "expected_frame_count": args.frames,
+        "actual_frame_count": int(video.get("nb_read_frames") or video.get("nb_frames") or -1),
         "checks": checks,
     }
     print(f"FFPROBE_QA {json.dumps(report, indent=2)}")
@@ -453,6 +567,7 @@ def host_main() -> None:
     item.add_argument("--width", required=True, type=int)
     item.add_argument("--height", required=True, type=int)
     item.add_argument("--duration", required=True, type=float)
+    item.add_argument("--frames", required=True, type=int)
     item.set_defaults(func=qa_video)
     parsed = parser.parse_args()
     parsed.func(parsed)
@@ -479,6 +594,12 @@ def blender_main() -> None:
     parser.add_argument("--host-python", default=sys.executable)
     parser.add_argument("--script-file", default=str(Path(__file__).resolve()))
     args = parser.parse_args(argv)
+    expected_dimensions = (1280, 540) if args.mode == "preview_10pct" else (3840, 1620)
+    if (args.width, args.height) != expected_dimensions:
+        raise ValueError(
+            f"Mode {args.mode} requires {expected_dimensions[0]}x{expected_dimensions[1]}, "
+            f"received {args.width}x{args.height}."
+        )
 
     score = json.loads(Path(args.beat_grid).read_text(encoding="utf-8"))
     total_frames = int(score["total_frames"])
@@ -507,7 +628,13 @@ def blender_main() -> None:
     scene.cycles.device = "CPU"
     scene.cycles.use_denoising = True
     scene.cycles.denoiser = "OPENIMAGEDENOISE"
-    scene.cycles.samples = 2 if args.smoke_test else (24 if args.mode == "preview_10pct" else 96)
+    scene.cycles.samples = 2 if args.smoke_test else (16 if args.mode == "preview_10pct" else 96)
+    scene.cycles.max_bounces = 4 if args.mode == "preview_10pct" else 8
+    scene.cycles.diffuse_bounces = 2 if args.mode == "preview_10pct" else 4
+    scene.cycles.glossy_bounces = 2 if args.mode == "preview_10pct" else 4
+    scene.cycles.transmission_bounces = 2 if args.mode == "preview_10pct" else 6
+    scene.cycles.volume_bounces = 0 if args.mode == "preview_10pct" else 2
+    scene.cycles.sample_clamp_indirect = 10.0 if args.mode == "preview_10pct" else 0.0
     scene.cycles.use_adaptive_sampling = True
     scene.cycles.adaptive_threshold = 0.03 if args.mode == "preview_10pct" else 0.012
     scene.cycles.use_persistent_data = True
@@ -592,8 +719,9 @@ def blender_main() -> None:
         if anisotropy is not None:
             anisotropy.default_value = 0.82
         coat = shader.inputs.get("Coat Weight")
-        if coat is not None:
-            coat.default_value = 0.24
+        if coat is None:
+            raise RuntimeError("Blender 4.5 Principled BSDF lacks the Coat Weight socket.")
+        coat.default_value = 0.24
         wave = nodes.new("ShaderNodeTexWave")
         wave.wave_type = "BANDS"
         wave.bands_direction = "X"
@@ -617,7 +745,11 @@ def blender_main() -> None:
 
     chrome = chrome_material("Brushed Titanium | Anisotropic Chrome")
     silver = chrome_material("Cold Silver | Subtitle")
+    font_glyphs = score.get("font_glyphs", {})
+    if not font_glyphs.get("underscore", False):
+        raise RuntimeError("Selected display font lacks U+005F underscore; refusing to render creator credit.")
     font = bpy.data.fonts.load(args.font)
+    location_title = score.get("location_title", "RTC X ROADS • HYDERABAD")
 
     def animate_transform(
         obj: Any,
@@ -722,7 +854,7 @@ def blender_main() -> None:
         1.05, chrome, 7.8, 10.15, -0.6, 0.0, 0.28, 1.7, 0.95,
     )
     add_title(
-        "RTC X ROADS • HYDERABAD", "ACT 2 | RTC X ROADS • HYDERABAD",
+        location_title, "ACT 2 | RTC X ROADS",
         0.72, silver, 8.0, 10.4, 0.0, 0.0, -1.45, 1.25, 1.0,
     )
 
@@ -795,7 +927,7 @@ def blender_main() -> None:
         obj = bpy.data.objects.new(name, curve)
         bpy.context.collection.objects.link(obj)
         obj.location.y = -1.4
-        lightning_frame = nearest_beat(10.45)
+        lightning_frame = nearest_beat(11.7)
         for frame, scale in (
             (max(1, lightning_frame - 4), 0.001),
             (lightning_frame, 1.0),
@@ -829,7 +961,7 @@ def blender_main() -> None:
         "ACT 3 | Beat-Synced Facade Lightning",
         (0.0, -2.0, 4.5), (0.40, 0.78, 1.0), 0.0, 15.0, 7.0,
     )
-    for base_second in (11.7, 13.2, 14.8, 17.0):
+    for base_second in (11.7, 13.2, 14.8, 15.8):
         frame = nearest_beat(base_second)
         for key_frame, power in (
             (max(1, frame - 2), 0.0),
@@ -907,18 +1039,18 @@ def blender_main() -> None:
     render_layers = tree.nodes.new("CompositorNodeRLayers")
     balance = tree.nodes.new("CompositorNodeColorBalance")
     balance.correction_method = "LIFT_GAMMA_GAIN"
-    balance.lift = (0.985, 0.995, 1.015)
-    balance.gamma = (1.0, 1.005, 1.02)
-    balance.gain = (1.035, 1.055, 1.08)
+    balance.inputs["Lift"].default_value = (0.985, 0.995, 1.015)
+    balance.inputs["Gamma"].default_value = (1.0, 1.005, 1.02)
+    balance.inputs["Gain"].default_value = (1.035, 1.055, 1.08)
     glow = tree.nodes.new("CompositorNodeGlare")
     glow.glare_type = "FOG_GLOW"
     glow.quality = "HIGH"
-    glow.threshold = 1.5
+    glow.inputs["Threshold"].default_value = 1.5
     lens = tree.nodes.new("CompositorNodeLensdist")
     lens.distortion_type = "HORIZONTAL"
     lens.inputs["Distortion"].default_value = 0.0
     lens.inputs["Dispersion"].default_value = 0.0
-    lightning_frame = nearest_beat(10.45)
+    lightning_frame = nearest_beat(11.7)
     for key_frame, dispersion in (
         (max(1, lightning_frame - 1), 0.0),
         (lightning_frame, 0.035),
@@ -929,8 +1061,8 @@ def blender_main() -> None:
     streaks = tree.nodes.new("CompositorNodeGlare")
     streaks.glare_type = "STREAKS"
     streaks.quality = "HIGH"
-    streaks.threshold = 3.8
-    streaks.streaks = 4
+    streaks.inputs["Threshold"].default_value = 3.8
+    streaks.inputs["Streaks"].default_value = 4
     composite = tree.nodes.new("CompositorNodeComposite")
     tree.links.new(render_layers.outputs["Image"], balance.inputs["Image"])
     tree.links.new(balance.outputs["Image"], glow.inputs["Image"])
@@ -943,17 +1075,121 @@ def blender_main() -> None:
     frames_dir.mkdir(parents=True, exist_ok=True)
     scene.render.filepath = str(output_root / "preflight_smoke_")
     if args.smoke_test:
+        if scene.render.engine != "CYCLES" or scene.cycles.device != "CPU":
+            raise RuntimeError("Smoke validation expected Cycles CPU.")
+        if not scene.cycles.use_denoising or scene.cycles.denoiser != "OPENIMAGEDENOISE":
+            raise RuntimeError("Smoke validation expected Cycles OpenImageDenoise.")
+        if not scene.render.use_motion_blur or scene.render.motion_blur_shutter <= 0:
+            raise RuntimeError("Smoke validation expected true render motion blur.")
+        if not scene.use_nodes or scene.node_tree is None:
+            raise RuntimeError("Smoke validation expected an enabled native compositor.")
+        nodes_by_type: dict[str, list[Any]] = {}
+        for node in scene.node_tree.nodes:
+            nodes_by_type.setdefault(node.bl_idname, []).append(node)
+        required_sockets = {
+            "CompositorNodeColorBalance": ("Image", "Lift", "Gamma", "Gain"),
+            "CompositorNodeLensdist": ("Image", "Distortion", "Dispersion"),
+        }
+        for node_type, sockets in required_sockets.items():
+            candidates = nodes_by_type.get(node_type, [])
+            if not candidates:
+                raise RuntimeError(f"Required compositor node missing: {node_type}")
+            for node in candidates:
+                socket_names = {socket.name for socket in node.inputs}
+                missing = [socket for socket in sockets if socket not in socket_names]
+                if missing:
+                    raise RuntimeError(f"{node_type} missing input sockets: {missing}")
+        glare_nodes = nodes_by_type.get("CompositorNodeGlare", [])
+        if len(glare_nodes) < 2:
+            raise RuntimeError("Both Fog Glow and Streaks compositor nodes are required.")
+        for node in glare_nodes:
+            socket_names = {socket.name for socket in node.inputs}
+            if "Image" not in socket_names or "Threshold" not in socket_names:
+                raise RuntimeError("Glare node missing Image/Threshold input sockets.")
+            if node.glare_type == "STREAKS" and "Streaks" not in socket_names:
+                raise RuntimeError("Streaks node is missing the Streaks input socket.")
+        glare_modes = {node.glare_type for node in glare_nodes}
+        if not {"FOG_GLOW", "STREAKS"}.issubset(glare_modes):
+            raise RuntimeError(f"Glare mode validation failed: {sorted(glare_modes)}")
+        required_bsdf = bpy.data.materials.get("ACT 3 | Devi Theatre Storm Plate")
+        chrome_bsdf_material = bpy.data.materials.get("Brushed Titanium | Anisotropic Chrome")
+        if required_bsdf is None or chrome_bsdf_material is None:
+            raise RuntimeError("Theatre/chrome Principled BSDF materials were not created.")
+        for material in (required_bsdf, chrome_bsdf_material):
+            shader = material.node_tree.nodes.get("Principled BSDF")
+            if shader is None:
+                raise RuntimeError(f"Principled BSDF node missing in {material.name}.")
+            for socket_name in ("Emission Color", "Coat Weight", "Metallic"):
+                if shader.inputs.get(socket_name) is None:
+                    raise RuntimeError(
+                        f"Principled BSDF socket {socket_name!r} missing in {material.name}."
+                    )
+        text_bodies = {
+            obj.data.body for obj in bpy.data.objects
+            if obj.type == "FONT"
+        }
+        required_titles = {
+            "WELCOME TO DEVI 70MM",
+            location_title,
+            "mr__vikky_07",
+        }
+        missing_titles = required_titles - text_bodies
+        if missing_titles:
+            raise RuntimeError(f"Required smoke-test title objects are missing: {sorted(missing_titles)}")
+
         scene.render.resolution_percentage = 10
-        scene.frame_set(first_frame)
-        bpy.ops.render.render(write_still=True)
-        smoke_path = output_root / f"preflight_smoke_{first_frame:04d}.png"
-        if not smoke_path.is_file():
-            raise RuntimeError("1-frame Cycles CPU + OIDN + Compositor smoke output is missing.")
+        smoke_frames = (
+            ("act1", nearest_beat(1.8)),
+            ("act2", nearest_beat(9.0)),
+            ("act3", nearest_beat(11.7)),
+            ("act4", nearest_beat(18.0)),
+        )
+        for act_name, frame in smoke_frames:
+            scene.frame_set(frame)
+            if act_name == "act1":
+                visible_title_names = ("ACT 1 | WELCOME TO",)
+            elif act_name == "act2":
+                visible_title_names = ("ACT 2 | WELCOME TO DEVI 70MM", "ACT 2 | RTC X ROADS")
+            elif act_name == "act4":
+                visible_title_names = ("ACT 4 | CREATOR CREDIT mr__vikky_07",)
+            else:
+                visible_title_names = ()
+            for title_name in visible_title_names:
+                title_obj = bpy.data.objects.get(title_name)
+                if title_obj is None or max(title_obj.scale) < 0.05:
+                    raise RuntimeError(
+                        f"{act_name} smoke frame {frame} does not show required title {title_name!r}."
+                    )
+            if act_name == "act3":
+                theatre_obj = bpy.data.objects.get("ACT 3 | Exact Devi Theatre Photo")
+                bolt_obj = bpy.data.objects.get("ACT 2-3 | Main Branching Lightning")
+                flash_obj = bpy.data.objects.get("ACT 3 | Beat-Synced Facade Lightning")
+                if theatre_obj is None or theatre_obj.scale.x < 0.5:
+                    raise RuntimeError("Act 3 smoke frame does not show the theatre plate.")
+                if bolt_obj is None or bolt_obj.scale.x < 0.5:
+                    raise RuntimeError("Act 3 smoke frame does not show the electric bolt.")
+                if flash_obj is None or flash_obj.data.energy < 1000.0:
+                    raise RuntimeError("Act 3 smoke frame does not include the facade lightning flash.")
+            smoke_path = output_root / f"smoke_{act_name}_{frame:04d}.png"
+            scene.render.filepath = str(output_root / f"smoke_{act_name}_{frame:04d}")
+            bpy.ops.render.render(write_still=True)
+            if not smoke_path.is_file() or smoke_path.stat().st_size == 0:
+                raise RuntimeError(f"{act_name} multi-act smoke output missing/empty: {smoke_path}")
+            print(
+                f"BLENDER_4_5_SMOKE_FRAME_OK act={act_name} frame={frame} "
+                f"file={smoke_path} bytes={smoke_path.stat().st_size}",
+                flush=True,
+            )
+        if len(smoke_frames) != 4:
+            raise RuntimeError("Expected four representative smoke frames.")
         print(
-            "BLENDER_4_5_SMOKE_OK "
-            f"frame={first_frame} cycles={scene.render.engine} "
-            f"device={scene.cycles.device} denoiser={scene.cycles.denoiser} "
-            f"motion_blur={scene.render.use_motion_blur} compositor={scene.use_nodes}"
+            "BLENDER_4_5_MULTI_ACT_SMOKE_OK "
+            f"font={args.font} bullet={font_glyphs.get('bullet')} "
+            f"underscore={font_glyphs.get('underscore')} "
+            f"cycles={scene.render.engine} device={scene.cycles.device} "
+            f"denoiser={scene.cycles.denoiser} motion_blur={scene.render.use_motion_blur} "
+            f"compositor={scene.use_nodes}",
+            flush=True,
         )
         return
 
@@ -963,8 +1199,8 @@ def blender_main() -> None:
         scene.render.filepath = str(path_without_extension)
         bpy.ops.render.render(write_still=True)
         image_path = Path(f"{path_without_extension}.png")
-        if not image_path.is_file():
-            raise RuntimeError(f"Blender did not write numbered frame {image_path}.")
+        if not image_path.is_file() or image_path.stat().st_size == 0:
+            raise RuntimeError(f"Blender did not write a non-empty numbered frame {image_path}.")
         return image_path
 
     part_milestones = {

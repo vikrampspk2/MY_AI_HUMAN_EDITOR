@@ -11,10 +11,17 @@ on:
         default: preview_10pct
   push:
     branches: [main]
-    paths: [trigger.txt]
+    paths:
+      - trigger.txt
+      - .github/workflows/render_devi_70mm.yml
+      - scripts/devi_70mm_pipeline.py
+      - scripts/install_blender_4_5.sh
 
 permissions:
   contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
 
 concurrency:
   group: devi-70mm-${{ github.ref }}
@@ -31,6 +38,9 @@ jobs:
       duration: ${{ steps.plan.outputs.duration }}
       width: ${{ steps.plan.outputs.width }}
       height: ${{ steps.plan.outputs.height }}
+      font_path: ${{ steps.plan.outputs.font_path }}
+      font_bullet: ${{ steps.plan.outputs.font_bullet }}
+      font_underscore: ${{ steps.plan.outputs.font_underscore }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -40,7 +50,8 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y ffmpeg xz-utils curl
+          sudo apt-get install -y ffmpeg xz-utils curl fontconfig fonts-dejavu-core
+          command -v fc-match
           ffmpeg -hide_banner -encoders | grep -q libx264
           ffmpeg -hide_banner -filters | grep -q loudnorm
           ffprobe -version | head -n 1
@@ -51,7 +62,7 @@ jobs:
           set -euo pipefail
           python3 -m venv /tmp/venv
           /tmp/venv/bin/python -m pip install --upgrade pip
-          /tmp/venv/bin/python -m pip install librosa numpy scipy opencv-python-headless Pillow requests ruff
+          /tmp/venv/bin/python -m pip install librosa numpy scipy opencv-python-headless Pillow requests ruff fonttools
 
       - name: Verify immutable assets, shell syntax, Python compilation and Ruff E9/F
         shell: bash
@@ -65,7 +76,7 @@ jobs:
           test "$(git hash-object "$AUDIO")" = 'c556510e9dc1673d415a6637f4bd5a2e16be528a'
           bash -n scripts/install_blender_4_5.sh
           PYTHONPYCACHEPREFIX=/tmp/pycache python3 -m py_compile scripts/devi_70mm_pipeline.py
-          /tmp/venv/bin/ruff check --select E9,F scripts/devi_70mm_pipeline.py
+          RUFF_CACHE_DIR=/tmp/ruff-cache /tmp/venv/bin/ruff check --select E9,F scripts/devi_70mm_pipeline.py
           echo 'ASSET_HASH_GUARD_OK: both protected asset blobs are unchanged.'
           echo 'BASH_N_OK: scripts/install_blender_4_5.sh'
           echo 'PY_COMPILE_OK: scripts/devi_70mm_pipeline.py'
@@ -124,6 +135,13 @@ jobs:
           bash scripts/install_blender_4_5.sh
           test -x /tmp/blender/blender
           /tmp/blender/blender --version | head -n 2
+          LDD_REPORT="$(ldd /tmp/blender/blender)"
+          if grep -q "not found" <<< "$LDD_REPORT"; then
+            echo "$LDD_REPORT" >&2
+            echo "Blender has unresolved shared libraries after installer recovery." >&2
+            exit 1
+          fi
+          echo "BLENDER_LDD_PREFLIGHT_OK: no missing shared libraries."
 
       - name: Analyze BGM, build storm plate and resolve mode
         id: plan
@@ -143,29 +161,44 @@ jobs:
             --image "$GITHUB_WORKSPACE/4ec806eb-e90b-4500-baae-46ed0eba9b3f.png" \
             --audio "$GITHUB_WORKSPACE/DC - Namaste BGM Ringtone [ Download Link 👇].mp3" \
             --out-dir /tmp/devi70mm
-          cp /tmp/fonts/Anton.ttf /tmp/devi70mm/Anton.ttf
+          cp /tmp/fonts/Display.ttf /tmp/devi70mm/Display.ttf
+          FONT_PATH=/tmp/devi70mm/Display.ttf
+          FONT_BULLET="$(/tmp/venv/bin/python -c "import json;print(str(json.load(open('/tmp/devi70mm/preflight_report.json'))['font']['glyphs']['bullet']).lower())")"
+          FONT_UNDERSCORE="$(/tmp/venv/bin/python -c "import json;print(str(json.load(open('/tmp/devi70mm/preflight_report.json'))['font']['glyphs']['underscore']).lower())")"
           FRAMES="$(/tmp/venv/bin/python -c "import json;print(json.load(open('/tmp/devi70mm/beat_grid.json'))['total_frames'])")"
           DURATION="$(/tmp/venv/bin/python -c "import json;print(json.load(open('/tmp/devi70mm/beat_grid.json'))['render_duration_seconds'])")"
           if [[ "$MODE" == 'preview_10pct' ]]; then WIDTH=1280; HEIGHT=540; else WIDTH=3840; HEIGHT=1620; fi
-          printf 'mode=%s\nframes=%s\nduration=%s\nwidth=%s\nheight=%s\n' \
-            "$MODE" "$FRAMES" "$DURATION" "$WIDTH" "$HEIGHT" >> "$GITHUB_OUTPUT"
-          echo "MODE=$MODE DURATION=$DURATION s FRAMES=$FRAMES OUTPUT=$WIDTH x $HEIGHT"
+          printf 'mode=%s\nframes=%s\nduration=%s\nwidth=%s\nheight=%s\nfont_path=%s\nfont_bullet=%s\nfont_underscore=%s\n' \
+            "$MODE" "$FRAMES" "$DURATION" "$WIDTH" "$HEIGHT" "$FONT_PATH" "$FONT_BULLET" "$FONT_UNDERSCORE" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Preflight plan"
+            echo "- Mode: $MODE"
+            echo "- Timeline: $DURATION s / $FRAMES frames @ 24 FPS"
+            echo "- Canvas: ${WIDTH}x${HEIGHT}"
+            echo "- Loaded display font path (Job 0): $FONT_PATH"
+            echo "- Glyph U+2022 (•): $FONT_BULLET"
+            echo "- Glyph U+005F (_): $FONT_UNDERSCORE"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "MODE=$MODE DURATION=$DURATION s FRAMES=$FRAMES OUTPUT=$WIDTH x $HEIGHT FONT=$FONT_PATH BULLET=$FONT_BULLET UNDERSCORE=$FONT_UNDERSCORE"
 
-      - name: One-frame Cycles CPU + OIDN + Compositor smoke test
+      - name: Four-act Cycles CPU + OIDN + Compositor smoke test
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p /tmp/devi70mm/smoke
-          DEVI_BLENDER_ENTRY=1 /tmp/blender/blender -b -t 4 \
-            -P scripts/devi_70mm_pipeline.py --python-exit-code 1 -- \
+          DEVI_BLENDER_ENTRY=1 /tmp/blender/blender -b -t 4 --python-exit-code 1 \
+            -P scripts/devi_70mm_pipeline.py -- \
             --smoke-test \
             --theatre-plate /tmp/devi70mm/theatre_storm.png \
             --beat-grid /tmp/devi70mm/beat_grid.json \
-            --font /tmp/devi70mm/Anton.ttf \
+            --font /tmp/devi70mm/Display.ttf \
             --output-dir /tmp/devi70mm/smoke \
             --mode preview_10pct --width 1280 --height 540
-          test -n "$(find /tmp/devi70mm/smoke -maxdepth 1 -name 'preflight_smoke_*.png' -print -quit)"
-          echo 'BLENDER_SMOKE_OK: Cycles CPU + OIDN + Compositor passed for one frame.'
+          for ACT in act1 act2 act3 act4; do
+            FILE_COUNT="$(find /tmp/devi70mm/smoke -maxdepth 1 -type f -name "smoke_${ACT}_*.png" -size +0c | wc -l)"
+            test "$FILE_COUNT" -eq 1
+          done
+          echo 'BLENDER_MULTI_ACT_SMOKE_OK: Act 1, Act 2, Act 3 and Act 4 produced four non-empty frames.'
 
       - name: Publish preflight bundle for matrix jobs
         uses: actions/upload-artifact@v4
@@ -203,7 +236,7 @@ jobs:
           sudo apt-get install -y xz-utils curl
           python3 -m venv /tmp/venv
           /tmp/venv/bin/python -m pip install --upgrade pip
-          /tmp/venv/bin/python -m pip install requests
+          /tmp/venv/bin/python -m pip install requests Pillow
 
       - name: Download Job 0 preparation bundle
         uses: actions/download-artifact@v4
@@ -225,21 +258,39 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/devi-part
-          DEVI_BLENDER_ENTRY=1 /tmp/blender/blender -b -t 4 \
-            -P scripts/devi_70mm_pipeline.py --python-exit-code 1 -- \
+          DEVI_BLENDER_ENTRY=1 /tmp/blender/blender -b -t 4 --python-exit-code 1 \
+            -P scripts/devi_70mm_pipeline.py -- \
             --render-part \
             --theatre-plate /tmp/devi-preflight/theatre_storm.png \
             --beat-grid /tmp/devi-preflight/beat_grid.json \
-            --font /tmp/devi-preflight/Anton.ttf \
+            --font /tmp/devi-preflight/Display.ttf \
             --output-dir /tmp/devi-part \
             --mode "$MODE" --width "$WIDTH" --height "$HEIGHT" \
             --part "$PART" --parts 16 --live-upload \
             --host-python /tmp/venv/bin/python \
             --script-file "$GITHUB_WORKSPACE/scripts/devi_70mm_pipeline.py"
-          ACTUAL="$(find /tmp/devi-part/frames -maxdepth 1 -type f -name 'frame_*.png' | wc -l)"
           START_FRAME=$(( (PART - 1) * TOTAL_FRAMES / 16 + 1 ))
           END_FRAME=$(( PART * TOTAL_FRAMES / 16 ))
           EXPECTED=$(( END_FRAME - START_FRAME + 1 ))
+          /tmp/venv/bin/python - "$PART" "$START_FRAME" "$END_FRAME" <<'PY'
+          import sys
+          from pathlib import Path
+          from PIL import Image
+
+          part, start, end = map(int, sys.argv[1:])
+          folder = Path('/tmp/devi-part/frames')
+          files = sorted(folder.glob('frame_*.png'))
+          expected = [folder / f'frame_{frame:04d}.png' for frame in range(start, end + 1)]
+          if [path.name for path in files] != [path.name for path in expected]:
+              raise SystemExit(f'[PART {part}/16] frame sequence is not contiguous')
+          for path in expected:
+              if not path.is_file() or path.stat().st_size == 0:
+                  raise SystemExit(f'[PART {part}/16] missing or empty PNG: {path}')
+              with Image.open(path) as image:
+                  image.verify()
+          print(f'[PART {part}/16] PNG_QA_OK frames={len(expected)} range={start}-{end}', flush=True)
+          PY
+          ACTUAL="$(find /tmp/devi-part/frames -maxdepth 1 -type f -name 'frame_*.png' | wc -l)"
           test "$ACTUAL" -eq "$EXPECTED"
           echo "[PART $PART/16] COMPLETE frames=$ACTUAL range=$START_FRAME-$END_FRAME"
 
@@ -263,6 +314,9 @@ jobs:
       DURATION: ${{ needs.preflight.outputs.duration }}
       WIDTH: ${{ needs.preflight.outputs.width }}
       HEIGHT: ${{ needs.preflight.outputs.height }}
+      FONT_PATH: ${{ needs.preflight.outputs.font_path }}
+      FONT_BULLET: ${{ needs.preflight.outputs.font_bullet }}
+      FONT_UNDERSCORE: ${{ needs.preflight.outputs.font_underscore }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -290,11 +344,26 @@ jobs:
           AUDIO_PATH: ${{ github.workspace }}/DC - Namaste BGM Ringtone [ Download Link 👇].mp3
         run: |
           set -euo pipefail
+          /tmp/venv/bin/python - "$TOTAL_FRAMES" <<'PY'
+          import sys
+          from pathlib import Path
+          from PIL import Image
+
+          total = int(sys.argv[1])
+          folder = Path('/tmp/devi-assembled')
+          frames = sorted(folder.glob('frame_*.png'))
+          expected = [folder / f'frame_{frame:04d}.png' for frame in range(1, total + 1)]
+          if [path.name for path in frames] != [path.name for path in expected]:
+              raise SystemExit(f'Frame sequence is not contiguous: expected {total}, found {len(frames)}')
+          for path in expected:
+              if not path.is_file() or path.stat().st_size == 0:
+                  raise SystemExit(f'Missing or zero-byte frame: {path}')
+              with Image.open(path) as image:
+                  image.verify()
+          print(f'ASSEMBLY_PNG_QA_OK frames={len(expected)} first=0001 last={total:04d}')
+          PY
           FRAME_COUNT="$(find /tmp/devi-assembled -maxdepth 1 -type f -name 'frame_*.png' | wc -l)"
           test "$FRAME_COUNT" -eq "$TOTAL_FRAMES"
-          for ((frame=1; frame<=TOTAL_FRAMES; frame++)); do
-            test -f "/tmp/devi-assembled/frame_$(printf '%04d' "$frame").png"
-          done
           if [[ "$MODE" == 'preview_10pct' ]]; then
             /tmp/venv/bin/python scripts/devi_70mm_pipeline.py contact-sheet \
               --frames-dir /tmp/devi-assembled \
@@ -317,7 +386,7 @@ jobs:
             -c:a aac -b:a 320k -ar 48000 -ac 2 \
             -movflags +faststart "$VIDEO"
           /tmp/venv/bin/python scripts/devi_70mm_pipeline.py qa \
-            --video "$VIDEO" --width "$WIDTH" --height "$HEIGHT" --duration "$DURATION"
+            --video "$VIDEO" --width "$WIDTH" --height "$HEIGHT" --duration "$DURATION" --frames "$TOTAL_FRAMES"
           echo "VIDEO=$VIDEO" >> "$GITHUB_ENV"
 
       - name: Upload preview or final master MP4 to GoFile
@@ -349,6 +418,9 @@ jobs:
             echo "- Frame rate: **24 FPS CFR**"
             echo "- Duration: **$DURATION s**"
             echo "- Renderer: **Blender 4.5 LTS / Cycles CPU / OIDN / native Compositor**"
+            echo "- Display font: **$FONT_PATH**"
+            echo "- Glyph U+2022 (•): **$FONT_BULLET**"
+            echo "- Glyph U+005F (_): **$FONT_UNDERSCORE**"
             echo "- Matrix parts: **16 / 16**"
             echo "- Frames validated: **$TOTAL_FRAMES**"
             echo
