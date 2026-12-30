@@ -153,7 +153,7 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == 'workflow_dispatch' ]]; then
             MODE='${{ inputs.mode }}'
           else
-            MODE="$(tr -d '\r\n' < trigger.txt)"
+            MODE="$(sed -n '1p' trigger.txt | tr -d '\r')"
           fi
           case "$MODE" in
             preview_10pct|final_4k) ;;
@@ -455,15 +455,42 @@ jobs:
             echo "WATERMARKED_VIDEO=$WATERMARKED_VIDEO" >> "$GITHUB_ENV"
           else
             PRESET=slow; CRF=12
-            VIDEO=/tmp/devi_70mm_final_4k.mp4
+            CLEAN_VIDEO=/tmp/devi_70mm_clean_final_4k.mp4
+            WATERMARKED_VIDEO=/tmp/devi_70mm_watermarked_final_4k.mp4
+            printf '%s' 'mr__vikky_07 • PREVIEW' > /tmp/devi_preview_top.txt
+            printf '%s' 'DEVI 70MM • DO NOT COPY' > /tmp/devi_preview_bottom.txt
+            TOP_FILTER="drawtext=fontfile='$FONT_PATH':textfile='/tmp/devi_preview_top.txt':fontcolor=white@0.35:fontsize=h*0.034:x='mod(t*42+w\\,w+tw)-tw':y=h*0.055:shadowcolor=black@0.55:shadowx=2:shadowy=2"
+            BOTTOM_FILTER="drawtext=fontfile='$FONT_PATH':textfile='/tmp/devi_preview_bottom.txt':fontcolor=white@0.35:fontsize=h*0.034:x='w-mod(t*38+tw\\,w+tw)':y='h-th-h*0.055':shadowcolor=black@0.55:shadowx=2:shadowy=2"
             ffmpeg -hide_banner -y -framerate 24 -start_number 1 \
               -i '/tmp/devi-assembled/frame_%04d.png' -ss "$AUDIO_START" -i "$AUDIO_PATH" -t 21.0 \
               -map 0:v:0 -map 1:a:0 -vf 'format=yuv420p' \
               -c:v libx264 -preset "$PRESET" -crf "$CRF" -r 24 -fps_mode cfr \
               -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv \
-              -af "$AUDIO_FILTER" -c:a aac -b:a 320k -ar 48000 -ac 2 -movflags +faststart "$VIDEO"
+              -af "$AUDIO_FILTER" -c:a aac -b:a 320k -ar 48000 -ac 2 -movflags +faststart \
+              "$CLEAN_VIDEO" > /tmp/clean_encode.log 2>&1 &
+            CLEAN_PID=$!
+            ffmpeg -hide_banner -y -framerate 24 -start_number 1 \
+              -i '/tmp/devi-assembled/frame_%04d.png' -ss "$AUDIO_START" -i "$AUDIO_PATH" -t 21.0 \
+              -map 0:v:0 -map 1:a:0 -vf "$TOP_FILTER,$BOTTOM_FILTER,format=yuv420p" \
+              -c:v libx264 -preset "$PRESET" -crf "$CRF" -r 24 -fps_mode cfr \
+              -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv \
+              -af "$AUDIO_FILTER" -c:a aac -b:a 320k -ar 48000 -ac 2 -movflags +faststart \
+              "$WATERMARKED_VIDEO" > /tmp/watermarked_encode.log 2>&1 &
+            WATERMARK_PID=$!
+            set +e
+            wait "$CLEAN_PID"; CLEAN_STATUS=$?
+            wait "$WATERMARK_PID"; WATERMARK_STATUS=$?
+            set -e
+            cat /tmp/clean_encode.log
+            cat /tmp/watermarked_encode.log
+            test "$CLEAN_STATUS" -eq 0
+            test "$WATERMARK_STATUS" -eq 0
             /tmp/venv/bin/python scripts/devi_70mm_pipeline.py qa \
-              --video "$VIDEO" --width "$WIDTH" --height "$HEIGHT" --duration 21 --frames 504
+              --video "$CLEAN_VIDEO" --width "$WIDTH" --height "$HEIGHT" --duration 21 --frames 504
+            /tmp/venv/bin/python scripts/devi_70mm_pipeline.py qa \
+              --video "$WATERMARKED_VIDEO" --width "$WIDTH" --height "$HEIGHT" --duration 21 --frames 504
+            VIDEO="$CLEAN_VIDEO"
+            echo "WATERMARKED_VIDEO=$WATERMARKED_VIDEO" >> "$GITHUB_ENV"
           fi
           echo "VIDEO=$VIDEO" >> "$GITHUB_ENV"
 
@@ -473,7 +500,9 @@ jobs:
         with:
           name: devi-70mm-preview-output
           path: |
-            /tmp/devi_70mm_preview_10pct.mp4
+            /tmp/devi_70mm_clean_preview.mp4
+            /tmp/devi_70mm_watermarked_preview.mp4
+            /tmp/devi-preflight/job0_visual_proof.png
             /tmp/devi-assembled/devi_70mm_contact_sheet.jpg
           if-no-files-found: error
           retention-days: 7
@@ -484,7 +513,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: devi-70mm-final-output
-          path: /tmp/devi_70mm_final_4k.mp4
+          path: |
+            /tmp/devi_70mm_clean_final_4k.mp4
+            /tmp/devi_70mm_watermarked_final_4k.mp4
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
@@ -504,7 +535,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload --file "$VIDEO" --json-out /tmp/video_upload.json || echo "[WARN] Final master upload failed; GitHub Artifact is safe."
+          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload --file /tmp/devi_70mm_clean_final_4k.mp4 --json-out /tmp/clean_video_upload.json || echo "[WARN] Clean final upload failed; GitHub Artifact is safe."
+          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload --file /tmp/devi_70mm_watermarked_final_4k.mp4 --json-out /tmp/watermarked_video_upload.json || echo "[WARN] Watermarked final upload failed; GitHub Artifact is safe."
 
       - name: Upload Job 0 visual proof PNG to GoFile (non-fatal)
         if: env.MODE == 'preview_10pct'
