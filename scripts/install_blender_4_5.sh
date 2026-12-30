@@ -4,12 +4,13 @@ set -euo pipefail
 INDEX_URL="https://download.blender.org/release/Blender4.5/"
 ARCHIVE_NAME="$(python3 - <<'PY'
 import re
-import urllib.request
+import subprocess
 
 url = "https://download.blender.org/release/Blender4.5/"
-request = urllib.request.Request(url, headers={"User-Agent": "Devi70mm-Installer/1.0"})
-with urllib.request.urlopen(request, timeout=60) as response:
-    page = response.read().decode("utf-8", errors="replace")
+page = subprocess.run(
+    ["curl", "-fsSL", "--retry", "3", "--retry-delay", "2", "-A", "Mozilla/5.0", url],
+    check=True, capture_output=True, text=True, timeout=60,
+).stdout
 archives = set(
     re.findall(r'href=["\'](blender-4\.5\.\d+-linux-x64\.tar\.xz)["\']', page, re.IGNORECASE)
 )
