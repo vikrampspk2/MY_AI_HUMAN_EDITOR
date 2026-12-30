@@ -9,16 +9,17 @@ on:
         type: choice
         options: [preview_10pct, final_4k]
         default: preview_10pct
+      source_run_id:
+        description: Existing render run ID for assemble-only
+        required: false
+        type: string
   push:
     branches: [main]
-    paths:
-      - trigger.txt
-      - .github/workflows/render_devi_70mm.yml
-      - scripts/devi_70mm_pipeline.py
-      - scripts/install_blender_4_5.sh
+    paths: [trigger.txt]
 
 permissions:
   contents: read
+  actions: read
 
 env:
   PYTHONUNBUFFERED: "1"
@@ -29,6 +30,7 @@ concurrency:
 
 jobs:
   preflight:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.source_run_id == '' }}
     name: "Job 0 — Preflight / Blender 4.5 smoke test"
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -210,6 +212,7 @@ jobs:
           compression-level: 0
 
   render:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.source_run_id == '' }}
     name: "Render segment ${{ matrix.part }}/16"
     needs: preflight
     runs-on: ubuntu-latest
@@ -306,14 +309,15 @@ jobs:
   assemble:
     name: Assemble, ffprobe QA and GoFile publish
     needs: [preflight, render]
+    if: ${{ always() && ((github.event_name == 'workflow_dispatch' && inputs.source_run_id != '') || (needs.preflight.result == 'success' && needs.render.result == 'success')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
-      MODE: ${{ needs.preflight.outputs.mode }}
-      TOTAL_FRAMES: ${{ needs.preflight.outputs.frames }}
-      DURATION: ${{ needs.preflight.outputs.duration }}
-      WIDTH: ${{ needs.preflight.outputs.width }}
-      HEIGHT: ${{ needs.preflight.outputs.height }}
+      MODE: ${{ inputs.source_run_id != '' && 'preview_10pct' || needs.preflight.outputs.mode }}
+      TOTAL_FRAMES: ${{ inputs.source_run_id != '' && '720' || needs.preflight.outputs.frames }}
+      DURATION: ${{ inputs.source_run_id != '' && '30' || needs.preflight.outputs.duration }}
+      WIDTH: ${{ inputs.source_run_id != '' && '1280' || needs.preflight.outputs.width }}
+      HEIGHT: ${{ inputs.source_run_id != '' && '540' || needs.preflight.outputs.height }}
       FONT_PATH: ${{ needs.preflight.outputs.font_path }}
       FONT_BULLET: ${{ needs.preflight.outputs.font_bullet }}
       FONT_UNDERSCORE: ${{ needs.preflight.outputs.font_underscore }}
@@ -331,7 +335,22 @@ jobs:
           /tmp/venv/bin/python -m pip install --upgrade pip
           /tmp/venv/bin/python -m pip install Pillow requests
 
-      - name: Download all 16 frame sequences
+      - name: Download Run #12 frames without rendering
+        if: ${{ inputs.source_run_id != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/devi-assembled
+          for PART in {1..16}; do
+            gh run download "$SOURCE_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "devi-render-part-$PART" --dir /tmp/devi-assembled
+          done
+          echo "Reused render artifacts from $SOURCE_RUN_ID; Blender skipped."
+
+      - name: Download current-run frame sequences
+        if: ${{ inputs.source_run_id == '' }}
         uses: actions/download-artifact@v4
         with:
           pattern: devi-render-part-*
@@ -389,27 +408,49 @@ jobs:
             --video "$VIDEO" --width "$WIDTH" --height "$HEIGHT" --duration "$DURATION" --frames "$TOTAL_FRAMES"
           echo "VIDEO=$VIDEO" >> "$GITHUB_ENV"
 
-      - name: Upload preview or final master MP4 to GoFile
-        shell: bash
-        run: |
-          set -euo pipefail
-          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload \
-            --file "$VIDEO" --json-out /tmp/video_upload.json
+      - name: Save preview MP4 and contact sheet as GitHub Artifact FIRST
+        if: env.MODE == 'preview_10pct'
+        uses: actions/upload-artifact@v4
+        with:
+          name: devi-70mm-preview-output
+          path: |
+            /tmp/devi_70mm_preview_10pct.mp4
+            /tmp/devi-assembled/devi_70mm_contact_sheet.jpg
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
 
-      - name: Upload 10-percent contact sheet JPG to GoFile
-        if: needs.preflight.outputs.mode == 'preview_10pct'
+      - name: Save final master as GitHub Artifact FIRST
+        if: env.MODE != 'preview_10pct'
+        uses: actions/upload-artifact@v4
+        with:
+          name: devi-70mm-final-output
+          path: /tmp/devi_70mm_final_4k.mp4
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload preview or final master MP4 to GoFile (non-fatal)
+        continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
-          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload \
-            --file /tmp/devi-assembled/devi_70mm_contact_sheet.jpg \
-            --json-out /tmp/contact_sheet_upload.json
+          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload --file "$VIDEO" --json-out /tmp/video_upload.json || echo "[WARN] GoFile MP4 upload failed; GitHub Artifact is safe."
+
+      - name: Upload 10-percent contact sheet JPG to GoFile (non-fatal)
+        if: env.MODE == 'preview_10pct'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          /tmp/venv/bin/python scripts/devi_70mm_pipeline.py upload --file /tmp/devi-assembled/devi_70mm_contact_sheet.jpg --json-out /tmp/contact_sheet_upload.json || echo "[WARN] GoFile contact sheet upload failed; GitHub Artifact is safe."
 
       - name: Publish verified outputs and live links
         shell: bash
         run: |
           set -euo pipefail
-          VIDEO_URL="$(/tmp/venv/bin/python -c "import json;print(json.load(open('/tmp/video_upload.json'))['download_url'])")"
+          VIDEO_URL=""
+          if [[ -f /tmp/video_upload.json ]]; then VIDEO_URL="$(/tmp/venv/bin/python -c "import json;print(json.load(open('/tmp/video_upload.json'))['download_url'])")"; fi
           {
             echo '# Devi 70MM CinemaScope render'
             echo
@@ -428,8 +469,12 @@ jobs:
             echo "- [CinemaScope MP4]($VIDEO_URL)"
           } >> "$GITHUB_STEP_SUMMARY"
           if [[ "$MODE" == 'preview_10pct' ]]; then
-            SHEET_URL="$(/tmp/venv/bin/python -c "import json;print(json.load(open('/tmp/contact_sheet_upload.json'))['download_url'])")"
-            echo "- [10% contact sheet JPG]($SHEET_URL)" >> "$GITHUB_STEP_SUMMARY"
+            if [[ -f /tmp/contact_sheet_upload.json ]]; then
+              SHEET_URL="$(/tmp/venv/bin/python -c "import json;print(json.load(open('/tmp/contact_sheet_upload.json'))['download_url'])")"
+              echo "- [10% contact sheet JPG]($SHEET_URL)" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- [WARN] GoFile contact sheet upload unavailable; GitHub Artifact is available." >> "$GITHUB_STEP_SUMMARY"
+            fi
           fi
 
       - name: Save render deliverables as Actions artifacts
