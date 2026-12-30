@@ -1033,6 +1033,74 @@ def blender_main() -> None:
             camera.location.z = 0.0
             camera.keyframe_insert(data_path="location", index=2, frame=min(total_frames, frame + 2))
 
+    def find_socket(sockets, *names):
+        for target in names:
+            t = target.strip().lower()
+            matches = [
+                s for s in sockets
+                if getattr(s, "name", "").strip().lower() == t
+                or getattr(s, "identifier", "").strip().lower() == t
+            ]
+            for s in matches:
+                if getattr(s, "enabled", True):
+                    return s
+            if matches:
+                return matches[0]
+        return None
+
+    def _coerce_socket_value(current, value):
+        if isinstance(current, bool):
+            return value if isinstance(value, bool) else None
+        if isinstance(current, (int, float)):
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return type(current)(value)
+            return None
+        if isinstance(current, str):
+            return value if isinstance(value, str) else None
+        try:
+            cur_len = len(current)
+        except TypeError:
+            return None
+        if isinstance(value, (tuple, list)):
+            if len(value) == cur_len:
+                return tuple(float(v) for v in value)
+            if cur_len == 4 and len(value) == 3:
+                return (float(value[0]), float(value[1]), float(value[2]), 1.0)
+        return None
+
+    def safe_set_socket(node, names, value, keyframe_at=None):
+        if isinstance(names, str):
+            names = (names,)
+        sock = find_socket(node.inputs, *names)
+        if sock is None:
+            print(f"[WARN] {node.name}: socket {names} not found — skipped", flush=True)
+            return False
+        coerced = _coerce_socket_value(sock.default_value, value)
+        if coerced is None:
+            print(f"[WARN] {node.name}.{sock.name}: bad value {value!r} for {type(sock.default_value).__name__} — skipped", flush=True)
+            return False
+        try:
+            sock.default_value = coerced
+            if keyframe_at is not None:
+                sock.keyframe_insert(data_path="default_value", frame=keyframe_at)
+            return True
+        except (TypeError, ValueError, RuntimeError, AttributeError) as exc:
+            print(f"[WARN] {node.name}.{sock.name}: {exc} — skipped", flush=True)
+            return False
+
+    def safe_link(tree, src_node, src_names, dst_node, dst_names):
+        if isinstance(src_names, str):
+            src_names = (src_names,)
+        if isinstance(dst_names, str):
+            dst_names = (dst_names,)
+        s_out = find_socket(src_node.outputs, *src_names) or (src_node.outputs[0] if src_node.outputs else None)
+        s_in = find_socket(dst_node.inputs, *dst_names) or (dst_node.inputs[0] if dst_node.inputs else None)
+        if s_out is None or s_in is None:
+            print(f"[WARN] link skipped: {src_node.name}{src_names} -> {dst_node.name}{dst_names}", flush=True)
+            return False
+        tree.links.new(s_out, s_in)
+        return True
+
     scene.use_nodes = True
     tree = scene.node_tree
     tree.nodes.clear()
@@ -1043,47 +1111,54 @@ def blender_main() -> None:
     streaks = tree.nodes.new("CompositorNodeGlare")
     composite = tree.nodes.new("CompositorNodeComposite")
 
+    # Set modes before resolving dynamic sockets; Blender can rebuild the input collection.
+    balance.correction_method = "LIFT_GAMMA_GAIN"
+    glow.glare_type = "FOG_GLOW"
+    glow.quality = "HIGH"
+    lens.distortion_type = "HORIZONTAL"
+    streaks.glare_type = "STREAKS"
+    streaks.quality = "HIGH"
+
     print(
         "COMPOSITOR_SOCKET_AUDIT "
         + repr([
             (
                 node.name,
                 node.bl_idname,
-                [(socket.name, socket.bl_idname, socket.type) for socket in node.inputs],
+                [
+                    (socket.name, socket.bl_idname, socket.type, getattr(socket, "identifier", ""))
+                    for socket in node.inputs
+                ],
             )
             for node in (balance, glow, lens, streaks)
         ]),
         flush=True,
     )
 
-    balance.correction_method = "LIFT_GAMMA_GAIN"
+    # Blender 4.5 Color Balance RGB values are node properties, not scalar input sockets.
     balance.lift = (0.985, 0.995, 1.015)
     balance.gamma = (1.0, 1.005, 1.02)
     balance.gain = (1.035, 1.055, 1.08)
 
-    glow.glare_type = "FOG_GLOW"
-    glow.quality = "HIGH"
-    glow.inputs["Threshold"].default_value = 1.5
-    lens.distortion_type = "HORIZONTAL"
-    lens.inputs["Distortion"].default_value = 0.0
-    lens.inputs["Dispersion"].default_value = 0.0
+    safe_set_socket(glow, "Threshold", 1.5)
+    safe_set_socket(lens, ("Distortion", "Distortion Radial", "Distortion Amount"), 0.0)
+    safe_set_socket(lens, "Dispersion", 0.0)
     lightning_frame = nearest_beat(11.7)
     for key_frame, dispersion in (
         (max(1, lightning_frame - 1), 0.0),
         (lightning_frame, 0.035),
         (min(total_frames, lightning_frame + 2), 0.0),
     ):
-        lens.inputs["Dispersion"].default_value = dispersion
-        lens.inputs["Dispersion"].keyframe_insert(data_path="default_value", frame=key_frame)
-    streaks.glare_type = "STREAKS"
-    streaks.quality = "HIGH"
-    streaks.inputs["Threshold"].default_value = 3.8
-    streaks.inputs["Streaks"].default_value = 4
-    tree.links.new(render_layers.outputs["Image"], balance.inputs["Image"])
-    tree.links.new(balance.outputs["Image"], glow.inputs["Image"])
-    tree.links.new(glow.outputs["Image"], lens.inputs["Image"])
-    tree.links.new(lens.outputs["Image"], streaks.inputs["Image"])
-    tree.links.new(streaks.outputs["Image"], composite.inputs["Image"])
+        safe_set_socket(lens, "Dispersion", dispersion, keyframe_at=key_frame)
+
+    safe_set_socket(streaks, "Threshold", 3.8)
+    safe_set_socket(streaks, ("Streaks", "Streak Count"), 4)
+
+    safe_link(tree, render_layers, ("Image",), balance, ("Image", "Color"))
+    safe_link(tree, balance, ("Image", "Color"), glow, ("Image",))
+    safe_link(tree, glow, ("Image",), lens, ("Image",))
+    safe_link(tree, lens, ("Image",), streaks, ("Image",))
+    safe_link(tree, streaks, ("Image",), composite, ("Image",))
 
     output_root = Path(args.output_dir)
     frames_dir = output_root / "frames"
