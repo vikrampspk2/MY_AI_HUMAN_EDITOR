@@ -1038,15 +1038,32 @@ def blender_main() -> None:
     tree.nodes.clear()
     render_layers = tree.nodes.new("CompositorNodeRLayers")
     balance = tree.nodes.new("CompositorNodeColorBalance")
-    balance.correction_method = "LIFT_GAMMA_GAIN"
-    balance.inputs["Lift"].default_value = (0.985, 0.995, 1.015)
-    balance.inputs["Gamma"].default_value = (1.0, 1.005, 1.02)
-    balance.inputs["Gain"].default_value = (1.035, 1.055, 1.08)
     glow = tree.nodes.new("CompositorNodeGlare")
+    lens = tree.nodes.new("CompositorNodeLensdist")
+    streaks = tree.nodes.new("CompositorNodeGlare")
+    composite = tree.nodes.new("CompositorNodeComposite")
+
+    print(
+        "COMPOSITOR_SOCKET_AUDIT "
+        + repr([
+            (
+                node.name,
+                node.bl_idname,
+                [(socket.name, socket.bl_idname, socket.type) for socket in node.inputs],
+            )
+            for node in (balance, glow, lens, streaks)
+        ]),
+        flush=True,
+    )
+
+    balance.correction_method = "LIFT_GAMMA_GAIN"
+    balance.lift = (0.985, 0.995, 1.015)
+    balance.gamma = (1.0, 1.005, 1.02)
+    balance.gain = (1.035, 1.055, 1.08)
+
     glow.glare_type = "FOG_GLOW"
     glow.quality = "HIGH"
     glow.inputs["Threshold"].default_value = 1.5
-    lens = tree.nodes.new("CompositorNodeLensdist")
     lens.distortion_type = "HORIZONTAL"
     lens.inputs["Distortion"].default_value = 0.0
     lens.inputs["Dispersion"].default_value = 0.0
@@ -1058,12 +1075,10 @@ def blender_main() -> None:
     ):
         lens.inputs["Dispersion"].default_value = dispersion
         lens.inputs["Dispersion"].keyframe_insert(data_path="default_value", frame=key_frame)
-    streaks = tree.nodes.new("CompositorNodeGlare")
     streaks.glare_type = "STREAKS"
     streaks.quality = "HIGH"
     streaks.inputs["Threshold"].default_value = 3.8
     streaks.inputs["Streaks"].default_value = 4
-    composite = tree.nodes.new("CompositorNodeComposite")
     tree.links.new(render_layers.outputs["Image"], balance.inputs["Image"])
     tree.links.new(balance.outputs["Image"], glow.inputs["Image"])
     tree.links.new(glow.outputs["Image"], lens.inputs["Image"])
