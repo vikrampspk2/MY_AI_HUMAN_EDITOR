@@ -111,15 +111,24 @@ def download_audio_pytubefix(build):
     return None
 
 
-def source_audio(build):
+def source_audio(build, ref_path=None):
+    local_hits = sorted(p for p in (ROOT / "assets").glob("audio.*") if p.is_file() and p.stat().st_size > 10_000)
+    if local_hits:
+        print(f"[prep] using verified local audio asset: {local_hits[0].name} ({local_hits[0].stat().st_size} bytes)", flush=True)
+        return local_hits[0], "assets"
     ensure_deno_on_path()
     for fn in (download_audio_ytdlp, download_audio_pytubefix):
         hit = fn(build)
         if hit is not None:
-            return hit
+            return hit, "youtube"
+    if ref_path is not None and ref_path.exists() and ref_path.stat().st_size > 100_000:
+        print(
+            "::warning::YouTube bot-gated sZFu2HMfeZM; using Aaradhana reference video audio temporarily as approved by user.",
+            flush=True,
+        )
+        return ref_path, "reference"
     raise RuntimeError(
-        f"FATAL: failed to download YouTube audio from {YT_URL} via both yt-dlp (Deno) and pytubefix. "
-        "Refusing to produce a silent or wrong-audio video."
+        f"FATAL: failed to obtain audio from assets/audio.*, YouTube ({YT_URL}), or reference video."
     )
 
 
@@ -142,17 +151,20 @@ def pick_start(mono, sr):
     return max(0.0, start)
 
 
-def cut_audio(build, src):
-    """Convert downloaded track to 48kHz stereo WAV trimmed strictly to 19.875s."""
+def cut_audio(build, src, force_start=None):
+    """Convert audio source to 48kHz stereo WAV trimmed strictly to 19.875s."""
     pcm = subprocess.run(
         ["ffmpeg", "-v", "error", "-i", str(src), "-ac", "1", "-ar", "8000", "-f", "f32le", "-"],
         check=True, capture_output=True,
     ).stdout
     mono = np.frombuffer(pcm, np.float32)
     if mono.size < 8000:
-        raise RuntimeError(f"FATAL: downloaded audio is too short ({mono.size} samples)")
-    want = os.environ.get("AUDIO_START", "auto").strip() or "auto"
-    start = pick_start(mono, 8000) if want == "auto" else max(0.0, float(want))
+        raise RuntimeError(f"FATAL: source audio is too short ({mono.size} samples)")
+    if force_start is not None:
+        start = max(0.0, float(force_start))
+    else:
+        want = os.environ.get("AUDIO_START", "auto").strip() or "auto"
+        start = pick_start(mono, 8000) if want == "auto" else max(0.0, float(want))
     wav = build / "audio.wav"
     run([
         "ffmpeg", "-y", "-v", "error",
@@ -194,20 +206,41 @@ def extract_beats(build, start):
 
 
 def download_reference(build):
-    """Download Aaradhana reference video from Google Drive via gdown --fuzzy (non-fatal)."""
+    """Download Aaradhana reference video from Google Drive (direct verified URL + gdown fallback)."""
     ref = build / "reference.mp4"
-    for attempt in range(1, 4):
+    drive_id = "165v1OCHQPjc6vLLmkfgbyF-xPbAAoPyJ"
+    direct_url = f"https://drive.usercontent.google.com/download?id={drive_id}&export=download&confirm=t"
+    drive_uc = f"https://drive.google.com/uc?id={drive_id}"
+
+    for attempt in range(1, 3):
         try:
-            print(f"[prep] gdown --fuzzy attempt {attempt}/3", flush=True)
-            run([sys.executable, "-m", "gdown", "--fuzzy", DRIVE_URL, "-O", str(ref)])
-            if ref.exists() and ref.stat().st_size > 100_000:
-                print(f"[prep] reference.mp4 downloaded ({ref.stat().st_size} bytes)", flush=True)
+            print(f"[prep] curl direct Drive attempt {attempt}/2 ({drive_id})", flush=True)
+            run([
+                "curl", "-fL", "--retry", "3", "--retry-all-errors", "--max-time", "180",
+                "-o", str(ref), direct_url,
+            ])
+            if ref.exists() and ref.stat().st_size > 1_000_000:
+                print(f"[prep] reference.mp4 downloaded via curl ({ref.stat().st_size} bytes)", flush=True)
                 return ref
+            ref.unlink(missing_ok=True)
         except Exception as e:
-            print(f"[prep] gdown attempt {attempt}/3 failed: {e}", flush=True)
+            print(f"[prep] curl direct Drive attempt {attempt}/2 failed: {e}", flush=True)
+            ref.unlink(missing_ok=True)
+            time.sleep(5 * attempt)
+
+    for attempt in range(1, 3):
+        try:
+            print(f"[prep] gdown fallback attempt {attempt}/2 ({drive_id})", flush=True)
+            run([sys.executable, "-m", "gdown", drive_uc, "-O", str(ref)])
+            if ref.exists() and ref.stat().st_size > 1_000_000:
+                print(f"[prep] reference.mp4 downloaded via gdown ({ref.stat().st_size} bytes)", flush=True)
+                return ref
+            ref.unlink(missing_ok=True)
+        except Exception as e:
+            print(f"[prep] gdown attempt {attempt}/2 failed: {e}", flush=True)
             ref.unlink(missing_ok=True)
             time.sleep(6 * attempt)
-    print("::warning::Aaradhana reference video unavailable (Drive rate-limit); using verified 477-frame envelope table.", flush=True)
+    print("::warning::Aaradhana reference video unavailable; using verified 477-frame envelope table.", flush=True)
     return None
 
 
@@ -292,12 +325,17 @@ def main(build="build"):
     download_font(build)
     ref_path = download_reference(build)
     ref_meta = inspect_reference(ref_path)
-    src = source_audio(build)
-    start = cut_audio(build, src)
+    src, audio_src = source_audio(build, ref_path)
+    start = cut_audio(build, src, force_start=0.0 if audio_src == "reference" else None)
     beats_data = extract_beats(build, start)
+    beats_data["audio_source"] = audio_src
     beats_data["reference"] = ref_meta
     (build / "beats.json").write_text(json.dumps(beats_data, indent=1))
-    print(f"[prep] beats.json written: {len(beats_data['peaks'])} peaks via librosa, bpm={beats_data['tempo_bpm']}", flush=True)
+    print(
+        f"[prep] beats.json written: {len(beats_data['peaks'])} peaks via librosa, "
+        f"bpm={beats_data['tempo_bpm']}, audio_source={audio_src}",
+        flush=True,
+    )
     for pat in ("yt_src.*", "yt_fix.*"):
         for p in build.glob(pat):
             p.unlink(missing_ok=True)
