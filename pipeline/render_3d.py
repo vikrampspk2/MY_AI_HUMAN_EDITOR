@@ -462,8 +462,9 @@ def ease_smooth(t):
     return t * t * (3.0 - 2.0 * t)
 
 
-def build_hero_scene(font):
+def build_hero_scene():
     scene = reset_scene()
+    font = load_font()
     scene.render.film_transparent = False
     scene.render.image_settings.color_mode = "RGB"
     beats = C.load_beats(BUILD)
@@ -822,9 +823,10 @@ def build_storm_sky_scene():
     return scene
 
 
-def build_watermark_scene(font):
+def build_watermark_scene():
     """Genuine 3D extruded brushed-silver mr_vikky__07 watermark loop (48 frames, RGBA)."""
     scene = reset_scene()
+    font = load_font()
     scene.render.resolution_x = 560
     scene.render.resolution_y = 120
     scene.render.film_transparent = True
@@ -864,9 +866,8 @@ def render_frame(scene, frame, dest):
 
 
 def main():
-    font = load_font()
     if A.watermark:
-        scene = build_watermark_scene(font)
+        scene = build_watermark_scene()
         indices = range(C.WM_N) if A.watermark == "all" else [int(i) for i in A.watermark.split(",") if i.strip()]
         out_dir = BUILD / "wm"
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -879,7 +880,7 @@ def main():
 
     if A.smoke:
         # Fast Blender 4.5.18 LTS API gate verifying hero, smoke, lightning, sky, glare, OIDN
-        hero_s = build_hero_scene(font)
+        hero_s = build_hero_scene()
         hero_s.render.resolution_percentage = 25
         hero_s.cycles.samples = 4
         smoke_dir = BUILD / "smoke"
@@ -904,7 +905,7 @@ def main():
     sky_frames = [f for f in frames if C.ACT4 <= f <= C.N]
 
     if hero_frames:
-        hero_s = build_hero_scene(font)
+        hero_s = build_hero_scene()
         for f in hero_frames:
             render_frame(hero_s, f, out_dir / f"hero_{f:04d}.png")
 
