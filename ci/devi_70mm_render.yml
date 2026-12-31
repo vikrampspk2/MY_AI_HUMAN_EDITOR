@@ -1,0 +1,61 @@
+name: DEVI 70MM 4K Render
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [trigger.txt, .github/workflows/devi_70mm_render.yml]
+permissions:
+  contents: write
+concurrency:
+  group: devi-70mm
+  cancel-in-progress: true
+env:
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  prep:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - uses: denoland/setup-deno@v2
+      - run: bash tools/ci.sh prep
+        env:
+          YT_COOKIES_B64: ${{ secrets.YT_COOKIES_B64 }}
+      - uses: actions/upload-artifact@v4
+        with: {name: prep-bundle, path: build/, overwrite: true}
+  render:
+    needs: prep
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: prep-bundle, path: build}
+      - run: bash tools/ci.sh render ${{ matrix.part }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "chunk-${{ matrix.part }}", path: frames/, overwrite: true, compression-level: 0}
+  assemble:
+    needs: [prep, render]
+    if: ${{ always() && needs.prep.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - uses: actions/download-artifact@v4
+        with: {name: prep-bundle, path: build}
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with: {pattern: chunk-*, merge-multiple: true, path: frames}
+      - run: bash tools/ci.sh assemble
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: DEVI_70MM_deliverables, path: out/, overwrite: true, compression-level: 0}
