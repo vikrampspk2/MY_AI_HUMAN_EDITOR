@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+build/
+out/
+.blender/
+kaggle_build/
+*.tar.xz

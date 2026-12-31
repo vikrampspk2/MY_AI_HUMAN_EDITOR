@@ -1,61 +1,131 @@
-name: DEVI 70MM 4K Render
+name: DEVI 70MM Theatre Render
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: [trigger.txt, .github/workflows/devi_70mm_render.yml]
+    inputs:
+      mode:
+        type: choice
+        options: [full, preview]
+        default: full
+      force_cpu:
+        type: boolean
+        default: false
+      audio_start:
+        description: "Song offset in seconds, or auto (lands the biggest drop on the 70MM slam)"
+        default: auto
 permissions:
   contents: write
 concurrency:
   group: devi-70mm
-  cancel-in-progress: true
+  cancel-in-progress: false
 env:
-  GH_TOKEN: ${{ github.token }}
+  RENDER_MODE: ${{ inputs.mode }}
+  AUDIO_START: ${{ inputs.audio_start }}
 jobs:
-  prep:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 180
+  kaggle_attempt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    outputs:
+      engine: ${{ steps.kaggle.outputs.engine }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - name: Kaggle GPU with 3-minute queue failover
+        id: kaggle
+        env:
+          FORCE_CPU: ${{ inputs.force_cpu }}
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -m pip install -q kaggle numpy opencv-python-headless || true
+          python pipeline/kaggle_runner.py
+      - uses: actions/upload-artifact@v4
+        if: steps.kaggle.outputs.engine == 'kaggle_done'
+        with: {name: kaggle_out, path: out/, retention-days: 3}
+
+  github_cpu_prep:
+    needs: kaggle_attempt
+    if: ${{ !cancelled() && needs.kaggle_attempt.outputs.engine != 'kaggle_done' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.11"}
       - uses: denoland/setup-deno@v2
-      - run: bash tools/ci.sh prep
+      - uses: actions/cache@v4
+        with: {path: blender-4.5.10-linux-x64.tar.xz, key: blender-4.5.10-linux-x64}
+      - run: bash pipeline/run_all.sh prep
         env:
           YT_COOKIES_B64: ${{ secrets.YT_COOKIES_B64 }}
       - uses: actions/upload-artifact@v4
-        with: {name: prep-bundle, path: build/, overwrite: true}
-  render:
-    needs: prep
-    runs-on: ubuntu-24.04
-    timeout-minutes: 360
+        with:
+          name: prep_bundle
+          retention-days: 1
+          path: |
+            build/audio.wav
+            build/beats.json
+            build/reference.mp4
+            build/Anton-Regular.ttf
+            build/sky_matte.png
+            build/qa_sky_mask.jpg
+
+  github_cpu_render_shards:
+    needs: [kaggle_attempt, github_cpu_prep]
+    if: ${{ !cancelled() && needs.github_cpu_prep.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
     strategy:
       fail-fast: false
+      max-parallel: 16
       matrix:
-        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        shard: ${{ fromJSON(inputs.mode == 'preview' && '[0]' || '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]') }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with: {path: blender-4.5.10-linux-x64.tar.xz, key: blender-4.5.10-linux-x64}
       - uses: actions/download-artifact@v4
-        with: {name: prep-bundle, path: build}
-      - run: bash tools/ci.sh render ${{ matrix.part }}
+        with: {name: prep_bundle, path: build}
+      - run: bash pipeline/run_all.sh shard ${{ matrix.shard }} "$RENDER_MODE"
       - uses: actions/upload-artifact@v4
         if: always()
-        with: {name: "chunk-${{ matrix.part }}", path: frames/, overwrite: true, compression-level: 0}
-  assemble:
-    needs: [prep, render]
-    if: ${{ always() && needs.prep.result == 'success' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 360
+        with:
+          name: shard-${{ matrix.shard }}
+          retention-days: 1
+          compression-level: 0
+          path: |
+            build/frames/hero_*.png
+            build/wm/wm_*.png
+
+  assemble_and_publish:
+    needs: [kaggle_attempt, github_cpu_prep, github_cpu_render_shards]
+    if: ${{ !cancelled() && (needs.kaggle_attempt.outputs.engine == 'kaggle_done' || needs.github_cpu_prep.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.11"}
       - uses: actions/download-artifact@v4
-        with: {name: prep-bundle, path: build}
+        if: needs.kaggle_attempt.outputs.engine == 'kaggle_done'
+        with: {name: kaggle_out, path: out}
       - uses: actions/download-artifact@v4
+        if: needs.kaggle_attempt.outputs.engine != 'kaggle_done'
+        with: {name: prep_bundle, path: build}
+      - uses: actions/download-artifact@v4
+        if: needs.kaggle_attempt.outputs.engine != 'kaggle_done'
         continue-on-error: true
-        with: {pattern: chunk-*, merge-multiple: true, path: frames}
-      - run: bash tools/ci.sh assemble
+        with: {pattern: "shard-*", merge-multiple: true, path: build}
+      - uses: actions/cache@v4
+        if: needs.kaggle_attempt.outputs.engine != 'kaggle_done'
+        with: {path: blender-4.5.10-linux-x64.tar.xz, key: blender-4.5.10-linux-x64}
+      - name: Composite and encode
+        if: needs.kaggle_attempt.outputs.engine != 'kaggle_done'
+        run: bash pipeline/run_all.sh assemble "$RENDER_MODE"
       - uses: actions/upload-artifact@v4
-        if: always()
-        with: {name: DEVI_70MM_deliverables, path: out/, overwrite: true, compression-level: 0}
+        with: {name: DEVI_70MM_deliverables, path: out/, compression-level: 0}
+      - name: Release and mirrors
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python pipeline/publish.py out

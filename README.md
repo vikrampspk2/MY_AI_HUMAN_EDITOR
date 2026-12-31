@@ -1,16 +1,22 @@
-# DEVI 70MM: 4K 21:9 cinema welcome intro
+# DEVI 70MM theatre intro (1920x810, 24 fps, 19.875 s)
 
-All CI logic is in `tools/ci.sh`. The workflow is a thin shim: copy `ci/devi_70mm_render.yml` to
-`.github/workflows/devi_70mm_render.yml` once (needs a login or token with `workflow` scope).
-After that, push a change to `trigger.txt` to render.
+**One-time setup:** move `ci/devi_70mm_render.yml` to `.github/workflows/devi_70mm_render.yml`
+(open the file on GitHub, edit, change the path in the file name box, commit).
 
-1. **prep** analyses the Drive reference, fetches the YouTube track, locks the timeline to the bass drop,
-   builds and gates the Blender scene, then smoke-tests and calibrates samples.
-2. **render** renders 16 interleaved parts on parallel runners.
-3. **assemble** recovers missing frames, masters the clean and `mr_vikky_07` MP4s, runs QA and uploads.
+**Run it:** Actions → **DEVI 70MM Theatre Render** → Run workflow, or
 
-Progress and GoFile links are written to `STATUS.md`.
+    gh workflow run devi_70mm_render.yml -R vikrampspk2/MY_AI_HUMAN_EDITOR -f mode=preview
 
-## If a download is blocked
-- YouTube: add secret `YT_COOKIES_B64` (base64 `cookies.txt`) or commit `assets/namaste_master.m4a`.
-- Drive: share the file as "Anyone with the link" or commit `assets/reference.mp4`.
+| Input | Meaning |
+|---|---|
+| `mode` | `full` (two MP4s) or `preview` (six stills, CPU only) |
+| `force_cpu` | skip Kaggle |
+| `audio_start` | song offset in seconds; `auto` puts the biggest energy jump on the first 70MM slam |
+
+Kaggle GPU is tried first. If it is not running within 180 s, 16 CPU shards take over.
+Results are in the run's artifacts, a GitHub Release, and GoFile/Litterbox (`LINKS.txt`).
+
+Secrets: `KAGGLE_USERNAME`, `KAGGLE_KEY`; optional `YT_COOKIES_B64` if YouTube blocks the runner.
+If it still blocks, commit the track as `assets/audio.m4a`.
+
+Offline checks: `python3 pipeline/selftest.py`
