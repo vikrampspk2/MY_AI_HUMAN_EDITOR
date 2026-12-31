@@ -1,70 +1,57 @@
-"""Offline checks for everything that does not need Blender: python3 pipeline/selftest.py"""
-import os, subprocess, sys, tempfile
+"""Offline self-test for timeline sharding, beat snapping, and roofline sky matte."""
+import tempfile
 from pathlib import Path
-import cv2
 import numpy as np
+
 import common as C
-import kaggle_runner as K
-import matte, prep
+import matte
+import prep
 
 
-def fake_clock(states):
-    t = [0.0]
-    it = iter(states)
-    last = [states[-1]]
-
-    def status():
-        last[0] = next(it, last[0])
-        return f'x/y has status "KernelWorkerStatus.{last[0]}"'
-
-    ready, why = K.watch(status, now=lambda: t[0], sleep=lambda s: t.__setitem__(0, t[0] + s))
-    return ready, why, t[0]
+def test_sharding():
+    shards = [C.shard_frames(i) for i in range(C.SHARDS)]
+    flat = sorted(f for s in shards for f in s)
+    assert flat == list(range(1, C.N + 1)), f"expected 1..{C.N}, got {len(flat)} frames"
+    counts = [len(s) for s in shards]
+    assert min(counts) >= 29 and max(counts) <= 30, f"uneven shard counts: {counts}"
+    hero_cnt = sum(1 for f in flat if 1 <= f <= C.HERO_END)
+    sky_cnt = sum(1 for f in flat if C.ACT4 <= f <= C.N)
+    assert hero_cnt == 335 and sky_cnt == 142, f"unexpected split hero={hero_cnt} sky={sky_cnt}"
 
 
-def test_watchdog():
-    assert K.normalise('a/b has status "KernelWorkerStatus.QUEUED"') == "queued"
-    assert K.normalise("queued\n") == "queued"
-    assert K.normalise('has status "KernelWorkerStatus.CANCEL_ACKNOWLEDGED"') == "cancelacknowledged"
-    assert K.normalise("403 Client Error: Forbidden") == "unknown"
-    ready, _, t = fake_clock(["QUEUED"])
-    assert not ready and t == 180
-    ready, _, t = fake_clock(["SOMETHING"])
-    assert not ready and t == 180
-    assert fake_clock(["QUEUED", "RUNNING", "RUNNING", "COMPLETE"])[0]
-    assert fake_clock(["ERROR", "QUEUED", "RUNNING", "RUNNING", "COMPLETE"])[0]  # stale first answer
-    ready, why, t = fake_clock(["QUEUED", "QUEUED", "ERROR"])
-    assert not ready and "error" in why and t == 30
-    ready, why, _ = fake_clock(["RUNNING"])
-    assert not ready and "40 minute" in why
+def test_beats_and_strikes():
+    sample_beats = [
+        {"peaks": []},
+        {"peaks": [{"t": 10.0, "s": 1.0}, {"t": 10.67, "s": 0.9}, {"t": 11.8, "s": 0.8}]},
+        {"peaks": [{"t": i / 10.0, "s": (i % 7) / 6.0} for i in range(200)]},
+    ]
+    for b in sample_beats:
+        slams = C.slam_frames(b)
+        assert len(slams) == 4 and slams == sorted(slams)
+        assert min(np.diff(slams)) >= 10
+        assert 232 <= slams[0] and slams[-1] <= 306
+        h_s = C.hero_strikes(b)
+        assert len(h_s) == 4
+        s_s = C.sky_strikes(b)
+        assert len(s_s) == 3
+        for s0, s1, _ in s_s:
+            assert C.ACT4 <= s0 < s1 <= C.N
 
 
-def test_timeline():
-    frames = sorted(f for i in range(C.SHARDS) for f in C.shard_frames(i))
-    assert frames == list(range(1, 335))
-    for peaks in ([], [{"t": 9.9, "s": 1}], [{"t": i / 10, "s": i % 7} for i in range(198)]):
-        s = C.slam_frames({"peaks": peaks})
-        assert len(s) == 4 and s == sorted(s) and min(np.diff(s)) >= 10 and 236 <= s[0] and s[-1] <= 310
-        assert len(C.sky_strikes({"peaks": peaks})) >= 3
-
-
-def test_matte(tmp):
-    photo = prep.PHOTO
-    if not photo.exists():  # synthetic facade with a stepped roofline against a flat sky
-        img = np.full((900, 1600, 3), (235, 205, 180), np.uint8)
-        cv2.rectangle(img, (100, 320), (1500, 900), (60, 90, 150), -1)
-        cv2.rectangle(img, (600, 200), (1000, 320), (40, 60, 120), -1)
-        cv2.rectangle(img, (300, 500), (500, 700), (235, 205, 180), -1)  # sky-coloured window
-        photo = tmp / "synthetic.png"
-        cv2.imwrite(str(photo), img)
-    alpha = matte.make(photo, tmp)
-    if photo != prep.PHOTO:
-        assert alpha[50, 50] > 0.95 and alpha[600, 800] < 0.05 and alpha[600, 400] < 0.05
-        assert alpha[250, 800] < 0.05 and alpha[250, 200] > 0.95
-    return photo
+def test_matte():
+    assert prep.PHOTO.exists(), f"Missing required photo: {prep.PHOTO}"
+    with tempfile.TemporaryDirectory() as tmp:
+        alpha = matte.make(prep.PHOTO, tmp)
+        frac = float(alpha.mean())
+        assert 0.15 < frac < 0.45, f"unexpected sky coverage: {frac:.3f}"
+        lower = float(alpha[int(alpha.shape[0] * 0.54):].max())
+        assert lower == 0.0, f"sky matte leaked into lower building: {lower}"
+        assert (Path(tmp) / "sky_matte.png").exists()
+        assert (Path(tmp) / "qa_sky_mask.jpg").exists()
 
 
 if __name__ == "__main__":
-    test_watchdog()
-    test_timeline()
-    test_matte(Path(tempfile.mkdtemp()))
+    test_sharding()
+    test_beats_and_strikes()
+    test_matte()
     print("SELFTEST OK")

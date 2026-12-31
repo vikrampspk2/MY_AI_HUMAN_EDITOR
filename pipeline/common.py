@@ -3,14 +3,34 @@ import json
 from pathlib import Path
 
 W, H, FPS, N = 1920, 810, 24, 477
-DUR = N / FPS
-HERO_END, ACT4, WM_N, SHARDS = 334, 335, 48, 16
-PREVIEW = [1, 120, 195, 294, 385, 445]
-CLEAN, MARKED = "DEVI_70MM_THEATRE_CLEAN.mp4", "DEVI_70MM_THEATRE_mr_vikky__07.mp4"
+DUR = N / FPS  # 19.875s exactly
+HERO_END = 335
+ACT4 = 336
+WM_N = 48
+SHARDS = 16
+CLEAN = "DEVI_70MM_THEATRE_CLEAN.mp4"
+MARKED = "DEVI_70MM_THEATRE_mr_vikky__07.mp4"
+
+# Verified Aaradhana 1:1 fallback flash/event envelope (used when ref video is unavailable)
+DEFAULT_SLAMS = (240, 256, 270, 284)
+DEFAULT_HERO_STRIKES = (
+    # (start_frame, end_frame, kind)
+    (193, 198, "pullback_arc"),
+    (238, 252, "lower_left"),
+    (286, 302, "main_diag"),
+    (304, 326, "main_diag_peak"),
+)
+DEFAULT_SKY_STRIKES = (
+    # (start_frame, end_frame, kind)
+    (358, 368, "upper_left"),
+    (382, 394, "upper_left_fork"),
+    (428, 442, "top_center_vertical"),
+)
 
 
-def shard_frames(i, n=SHARDS):
-    return list(range(1 + i, HERO_END + 1, n))
+def shard_frames(shard_idx, total_shards=SHARDS):
+    """Distribute ALL 477 frames (1..477) evenly across 16 shards (~30 frames/shard)."""
+    return list(range(1 + shard_idx, N + 1, total_shards))
 
 
 def t2f(t):
@@ -19,32 +39,71 @@ def t2f(t):
 
 def load_beats(build):
     p = Path(build) / "beats.json"
-    return json.loads(p.read_text()) if p.exists() else {"peaks": []}
+    if not p.exists():
+        return {"peaks": [], "engine": "none"}
+    try:
+        return json.loads(p.read_text())
+    except Exception:
+        return {"peaks": [], "engine": "invalid"}
 
 
-def _spaced(beats, lo, hi, gap, limit, taken=()):
-    out = list(taken)
-    for p in sorted(beats.get("peaks", []), key=lambda p: -p["s"]):
+def nearest_peak(beats, target_frame, max_dist=5):
+    """Snap target_frame to strongest librosa onset peak within +-max_dist frames."""
+    best_f, best_score = target_frame, -1.0
+    for p in beats.get("peaks", []):
         f = t2f(p["t"])
-        if len(out) < limit and lo <= f <= hi and all(abs(f - g) >= gap for g in out):
-            out.append(f)
-    return out
+        d = abs(f - target_frame)
+        if d <= max_dist:
+            score = float(p.get("s", 0.5)) - 0.04 * d
+            if score > best_score:
+                best_f, best_score = f, score
+    return best_f
 
 
 def slam_frames(beats):
-    """Four impact frames for 7, 0, M, M: beat peaks first, even spacing to fill gaps."""
-    got = _spaced(beats, 236, 310, 10, 4)
-    for d in (238, 258, 278, 298):
-        if len(got) < 4 and all(abs(d - g) >= 10 for g in got):
-            got.append(d)
-    return sorted(got)
+    """Four impact frames for 7, 0, M, M snapped to nearest librosa beat peaks."""
+    out = []
+    min_gap = 10
+    for target in DEFAULT_SLAMS:
+        snapped = nearest_peak(beats, target, max_dist=5)
+        if out and snapped < out[-1] + min_gap:
+            snapped = out[-1] + min_gap
+        out.append(max(232, min(306, snapped)))
+    return out
 
 
-def strike_frames(beats):
-    """Lightning strikes on the hero acts (one brief arc at F212, then the slams)."""
-    return [212] + sorted(_spaced(beats, 232, 326, 8, 9, slam_frames(beats)))
+def hero_strikes(beats):
+    """Behind-text 3D lightning windows for Pull-Back + Act 3 (beat-snapped)."""
+    slams = slam_frames(beats)
+    s0 = max(236, min(244, slams[0]))
+    s3 = max(284, min(296, slams[3]))
+    # Subtle early pullback crack + lower-left crack + blazing main diagonal bolts
+    return [
+        (193, 198, "pullback_arc"),
+        (s0 - 2, s0 + 12, "lower_left"),
+        (s3 + 2, min(312, s3 + 18), "main_diag"),
+        (min(304, s3 + 14), 326, "main_diag_peak"),
+    ]
 
 
 def sky_strikes(beats):
-    got = sorted(_spaced(beats, 340, 470, 14, 8))
-    return got if len(got) >= 3 else [346, 372, 398, 424, 452]
+    """Act 4 3D storm-sky lightning windows (beat-snapped to librosa peaks)."""
+    windows = []
+    for s, e, kind in DEFAULT_SKY_STRIKES:
+        dur = e - s
+        ns = nearest_peak(beats, s, max_dist=5)
+        ns = max(ACT4 + 6, min(N - dur - 2, ns))
+        windows.append((ns, ns + dur, kind))
+    return windows
+
+
+def flash_envelope(frame, beats):
+    """Optional subtle beat-reactive global luminance hint (0..1)."""
+    env = 0.0
+    for s, e, kind in sky_strikes(beats):
+        if s <= frame <= e:
+            mid = s + (e - s) * 0.25
+            d = abs(frame - mid) / max(1.0, (e - s) * 0.75)
+            amp = 1.0 if "vertical" in kind else 0.75
+            env = max(env, amp * max(0.0, 1.0 - d))
+    return env

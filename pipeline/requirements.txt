@@ -1,7 +1,9 @@
 numpy
-opencv-contrib-python-headless
+opencv-python-headless
+pillow
 librosa
 soundfile
 gdown
 yt-dlp[default]
-deno
+pytubefix
+requests

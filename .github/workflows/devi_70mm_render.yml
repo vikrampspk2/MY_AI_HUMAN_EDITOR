@@ -1,0 +1,169 @@
+name: DEVI 70MM Theatre Render (16-Shard CPU)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: devi-70mm-16shard
+  cancel-in-progress: false
+
+jobs:
+  prep:
+    name: Prep Inputs, Audio, Matte & Blender 4.5.18
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify theatre photo exists
+        run: test -s "4ec806eb-e90b-4500-baae-46ed0eba9b3f.png"
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Deno JS runtime (required for yt-dlp)
+        uses: denoland/setup-deno@v2
+
+      - name: Cache official Blender 4.5.18 LTS tarball
+        uses: actions/cache@v4
+        with:
+          path: blender-4.5.18-linux-x64.tar.xz
+          key: blender-4.5.18-linux-x64
+
+      - name: Prepare audio, beats, reference video, sky matte & smoke-test Blender 4.5.18
+        env:
+          YT_COOKIES_B64: ${{ secrets.YT_COOKIES_B64 }}
+        run: bash pipeline/run_all.sh prep
+
+      - name: Upload prep artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: prep
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            build/audio.wav
+            build/beats.json
+            build/Anton-Regular.ttf
+            build/sky_matte.png
+            build/qa_sky_mask.jpg
+            build/reference.mp4
+
+  render_shards:
+    name: Render Shard ${{ matrix.shard }} / 15
+    needs: prep
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore cached Blender 4.5.18 LTS tarball
+        uses: actions/cache@v4
+        with:
+          path: blender-4.5.18-linux-x64.tar.xz
+          key: blender-4.5.18-linux-x64
+
+      - name: Download prep artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: prep
+          path: build
+
+      - name: Render assigned Blender Cycles CPU frames (and 3D watermark on shard 0)
+        run: bash pipeline/run_all.sh shard ${{ matrix.shard }}
+
+      - name: Upload shard-${{ matrix.shard }} rendered frames
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}-frames
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+          path: build/frames/*.png
+
+      - name: Upload 3D watermark loop (shard 0)
+        if: matrix.shard == 0
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-0-wm
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+          path: build/wm/*.png
+
+  assemble_publish:
+    name: Composite, Dual Encode & Publish Masters
+    needs: [prep, render_shards]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Restore cached Blender 4.5.18 LTS tarball (safety-net repair)
+        uses: actions/cache@v4
+        with:
+          path: blender-4.5.18-linux-x64.tar.xz
+          key: blender-4.5.18-linux-x64
+
+      - name: Download prep artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: prep
+          path: build
+
+      - name: Download and merge all 16 frame shards
+        uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*-frames
+          merge-multiple: true
+          path: build/frames
+
+      - name: Download 3D watermark loop
+        uses: actions/download-artifact@v4
+        with:
+          name: shard-0-wm
+          path: build/wm
+
+      - name: Verify all 477 frames and 48 watermark frames
+        run: |
+          mkdir -p build/frames build/wm
+          HERO=$(find build/frames -maxdepth 1 -name 'hero_*.png' -size +1k | wc -l)
+          SKY=$(find build/frames -maxdepth 1 -name 'sky_*.png' -size +1k | wc -l)
+          WM=$(find build/wm -maxdepth 1 -name 'wm_*.png' -size +1k | wc -l)
+          echo "Found hero=$HERO/335 sky=$SKY/142 wm=$WM/48"
+
+      - name: Composite Act 4, blend 3D watermark, encode & validate BOTH MP4 masters
+        run: bash pipeline/run_all.sh assemble
+
+      - name: Upload deliverables artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DEVI_70MM_THEATRE_MASTERS
+          compression-level: 0
+          retention-days: 7
+          path: out/
+
+      - name: Publish to GitHub Release, GoFile/Litterbox & Step Summary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 pipeline/publish.py out
