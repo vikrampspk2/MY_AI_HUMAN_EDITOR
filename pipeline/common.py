@@ -10,21 +10,24 @@ WM_N = 48
 SHARDS = 16
 CLEAN = "DEVI_70MM_THEATRE_CLEAN.mp4"
 MARKED = "DEVI_70MM_THEATRE_mr_vikky__07.mp4"
+QA_FRAMES = (2, 45, 115, 205, 295, 395, 435, 458)
 
-# Verified Aaradhana 1:1 fallback flash/event envelope (used when ref video is unavailable)
-DEFAULT_SLAMS = (240, 256, 270, 284)
+# Exact V2 Aaradhana 1:1 choreography windows
+DEFAULT_SLAMS = (240, 254, 268, 282)
 DEFAULT_HERO_STRIKES = (
     # (start_frame, end_frame, kind)
-    (193, 198, "pullback_arc"),
-    (238, 252, "lower_left"),
-    (286, 302, "main_diag"),
-    (304, 326, "main_diag_peak"),
+    (193, 199, "pullback_arc"),
+    (238, 258, "bl_to_tr"),
+    (284, 308, "tl_to_br"),
+    (302, 324, "tl_to_br_peak"),
 )
 DEFAULT_SKY_STRIKES = (
-    # (start_frame, end_frame, kind)
-    (358, 368, "upper_left"),
-    (382, 394, "upper_left_fork"),
-    (428, 442, "top_center_vertical"),
+    # Continuous active storm lightning ALL THE WAY through F477
+    (362, 376, "upper_left"),
+    (388, 404, "left_and_right"),
+    (426, 442, "cloud_flash_center"),
+    (446, 468, "peak_vertical_right"),
+    (469, 477, "trailing_crackle"),
 )
 
 
@@ -47,63 +50,58 @@ def load_beats(build):
         return {"peaks": [], "engine": "invalid"}
 
 
-def nearest_peak(beats, target_frame, max_dist=5):
-    """Snap target_frame to strongest librosa onset peak within +-max_dist frames."""
+def nearest_peak(beats, target_frame, max_dist=3):
+    """Tightly snap target_frame to strongest librosa onset peak within +-max_dist frames."""
     best_f, best_score = target_frame, -1.0
     for p in beats.get("peaks", []):
         f = t2f(p["t"])
         d = abs(f - target_frame)
         if d <= max_dist:
-            score = float(p.get("s", 0.5)) - 0.04 * d
+            score = float(p.get("s", 0.5)) - 0.08 * d
             if score > best_score:
                 best_f, best_score = f, score
     return best_f
 
 
 def slam_frames(beats):
-    """Four impact frames for 7, 0, M, M snapped to nearest librosa beat peaks."""
+    """Four Z-depth impact frames for 7, 0, M, M tightly snapped near F240/F254/F268/F282."""
     out = []
-    min_gap = 10
+    min_gap = 11
     for target in DEFAULT_SLAMS:
-        snapped = nearest_peak(beats, target, max_dist=5)
+        snapped = nearest_peak(beats, target, max_dist=3)
         if out and snapped < out[-1] + min_gap:
             snapped = out[-1] + min_gap
-        out.append(max(232, min(306, snapped)))
+        out.append(max(236, min(290, snapped)))
     return out
 
 
 def hero_strikes(beats):
-    """Behind-text 3D lightning windows for Pull-Back + Act 3 (beat-snapped)."""
-    slams = slam_frames(beats)
-    s0 = max(236, min(244, slams[0]))
-    s3 = max(284, min(296, slams[3]))
-    # Subtle early pullback crack + lower-left crack + blazing main diagonal bolts
-    return [
-        (193, 198, "pullback_arc"),
-        (s0 - 2, s0 + 12, "lower_left"),
-        (s3 + 2, min(312, s3 + 18), "main_diag"),
-        (min(304, s3 + 14), 326, "main_diag_peak"),
-    ]
+    """Behind-text razor-thin 3D fractal lightning windows (locked to V2 timings)."""
+    return list(DEFAULT_HERO_STRIKES)
 
 
 def sky_strikes(beats):
-    """Act 4 3D storm-sky lightning windows (beat-snapped to librosa peaks)."""
+    """Act 4 continuous storm-sky lightning windows right up to F477."""
+    # Keep exact locked windows (tiny +-2 frame beat nudge only on non-trailing strikes)
     windows = []
     for s, e, kind in DEFAULT_SKY_STRIKES:
-        dur = e - s
-        ns = nearest_peak(beats, s, max_dist=5)
-        ns = max(ACT4 + 6, min(N - dur - 2, ns))
-        windows.append((ns, ns + dur, kind))
+        if kind == "trailing_crackle":
+            windows.append((s, e, kind))
+        else:
+            dur = e - s
+            ns = nearest_peak(beats, s, max_dist=2)
+            ns = max(s - 2, min(s + 2, ns))
+            windows.append((ns, min(N, ns + dur), kind))
     return windows
 
 
 def flash_envelope(frame, beats):
-    """Optional subtle beat-reactive global luminance hint (0..1)."""
+    """Subtle beat-reactive luminance envelope (0..1)."""
     env = 0.0
     for s, e, kind in sky_strikes(beats):
         if s <= frame <= e:
             mid = s + (e - s) * 0.25
             d = abs(frame - mid) / max(1.0, (e - s) * 0.75)
-            amp = 1.0 if "vertical" in kind else 0.75
+            amp = 0.85 if "peak" in kind else (0.35 if "trailing" in kind else 0.65)
             env = max(env, amp * max(0.0, 1.0 - d))
     return env

@@ -1,4 +1,4 @@
-"""Offline self-test for timeline sharding, beat snapping, and roofline sky matte."""
+"""Offline self-test for timeline sharding, V2 lightning coverage, and roofline sky matte."""
 import tempfile
 from pathlib import Path
 import numpy as np
@@ -22,20 +22,22 @@ def test_sharding():
 def test_beats_and_strikes():
     sample_beats = [
         {"peaks": []},
-        {"peaks": [{"t": 10.0, "s": 1.0}, {"t": 10.67, "s": 0.9}, {"t": 11.8, "s": 0.8}]},
+        {"peaks": [{"t": 10.0, "s": 1.0}, {"t": 10.58, "s": 0.9}, {"t": 11.17, "s": 0.8}]},
         {"peaks": [{"t": i / 10.0, "s": (i % 7) / 6.0} for i in range(200)]},
     ]
     for b in sample_beats:
         slams = C.slam_frames(b)
         assert len(slams) == 4 and slams == sorted(slams)
-        assert min(np.diff(slams)) >= 10
-        assert 232 <= slams[0] and slams[-1] <= 306
+        assert min(np.diff(slams)) >= 11
+        assert 236 <= slams[0] and slams[-1] <= 290
         h_s = C.hero_strikes(b)
         assert len(h_s) == 4
         s_s = C.sky_strikes(b)
-        assert len(s_s) == 3
+        assert len(s_s) == 5, f"expected 5 continuous Act 4 windows, got {len(s_s)}"
+        assert s_s[-1][1] == C.N, f"expected lightning active through F{C.N}, got {s_s[-1]}"
         for s0, s1, _ in s_s:
             assert C.ACT4 <= s0 < s1 <= C.N
+    assert C.QA_FRAMES == (2, 45, 115, 205, 295, 395, 435, 458)
 
 
 def test_matte():
@@ -54,4 +56,4 @@ if __name__ == "__main__":
     test_sharding()
     test_beats_and_strikes()
     test_matte()
-    print("SELFTEST OK")
+    print("SELFTEST V2 OK")
