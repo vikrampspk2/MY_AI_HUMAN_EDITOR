@@ -1,0 +1,374 @@
+name: DEVI 70MM v6 (Blender 4.5.18 + Linear NumPy)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  BLENDER_VER: "4.5.18"
+  BLENDER_TAR: "blender-4.5.18-linux-x64.tar.xz"
+  BLENDER_BASE: "https://download.blender.org/release/Blender4.5"
+  PHOTO_SHA256: "99377888dc420da04324b2ec662dc8a63e2902b34437bde4144bcc3499f5ea1a"
+
+jobs:
+  preflight:
+    name: Preflight (hash, tests, assets-v1, 25% smoke)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify theatre photo SHA-256
+        run: |
+          echo "${PHOTO_SHA256}  4ec806eb-e90b-4500-baae-46ed0eba9b3f.png" | sha256sum -c -
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install apt dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 \
+            libx11-6 libxkbcommon0 libsm6 libice6 xz-utils ffmpeg unzip
+
+      - name: Install pinned Python packages
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Run unit tests
+        run: python3 vfx/qa.py --hash --unit
+
+      - name: Cache Blender 4.5.18 LTS
+        uses: actions/cache@v6
+        with:
+          path: /tmp/blender_cache/blender-4.5.18-linux-x64.tar.xz
+          key: blender-4.5.18-linux-x64
+
+      - name: Download & SHA-256 verify Blender 4.5.18
+        run: |
+          mkdir -p /tmp/blender_cache /tmp/blender
+          curl -fsSL "${BLENDER_BASE}/blender-${BLENDER_VER}.sha256" -o /tmp/blender_cache/blender.sha256
+          if [ ! -s "/tmp/blender_cache/${BLENDER_TAR}" ]; then
+            curl -fL --retry 5 --retry-all-errors --retry-delay 5 \
+              "${BLENDER_BASE}/${BLENDER_TAR}" -o "/tmp/blender_cache/${BLENDER_TAR}"
+          fi
+          (cd /tmp/blender_cache && grep "${BLENDER_TAR}" blender.sha256 | sha256sum -c -)
+          tar -xJf "/tmp/blender_cache/${BLENDER_TAR}" -C /tmp/blender --strip-components=1
+          /tmp/blender/blender --version | head -n 2
+
+      - name: Cache assets-v1 (VDBs + HDRI + Font)
+        uses: actions/cache@v6
+        with:
+          path: /tmp/vfx_assets
+          key: vfx-assets-v1-${{ hashFiles('vfx/vdb.sha256') }}
+
+      - name: Ensure assets-v1 release contains VDBs, HDRI, and Saira font
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/vfx_assets/vdb
+          if ! gh release view assets-v1 >/dev/null 2>&1; then
+            gh release create assets-v1 \
+              --title "assets-v1 (JangaFX CC0 Cloud VDBs + HDRI + Font)" \
+              --notes "Static CC0 cloud VDBs, Poly Haven studio_small_09 HDRI, and SairaCondensed-Black.ttf for CI." \
+              --latest=false
+          fi
+          if [ ! -s /tmp/vfx_assets/vdb/cloud_01_variant_0000.vdb ]; then
+            gh release download assets-v1 --pattern '*.vdb' --dir /tmp/vfx_assets/vdb 2>/dev/null || true
+          fi
+          if ! (cd /tmp/vfx_assets/vdb && sha256sum -c "$GITHUB_WORKSPACE/vfx/vdb.sha256" >/dev/null 2>&1); then
+            echo "Populating VDB clouds into assets-v1 release..."
+            python3 - <<'PY'
+          import re, urllib.request
+          url = "https://www.mediafire.com/file/879onggscuon7ew/CloudPackVDB.zip/file"
+          req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+          html = urllib.request.urlopen(req, timeout=45).read().decode("utf-8", "ignore")
+          m = re.search(r"https://download[0-9]+\.mediafire\.com/[^\s\"'<>]+CloudPackVDB\.zip", html)
+          assert m, "MediaFire direct link not found"
+          dl = m.group(0)
+          r = urllib.request.Request(dl, headers={"User-Agent": "Mozilla/5.0"})
+          with urllib.request.urlopen(r, timeout=240) as resp, open("/tmp/CloudPackVDB.zip", "wb") as f:
+              while chunk := resp.read(1 << 20):
+                  f.write(chunk)
+          PY
+            unzip -q -o /tmp/CloudPackVDB.zip -d /tmp/vdb_raw
+            cp /tmp/vdb_raw/CloudPack/CloudPackVDB/cloud_0{1,2,3,5,8}_variant_0000.vdb /tmp/vfx_assets/vdb/
+            (cd /tmp/vfx_assets/vdb && sha256sum -c "$GITHUB_WORKSPACE/vfx/vdb.sha256")
+            gh release upload assets-v1 /tmp/vfx_assets/vdb/*.vdb vfx/vdb.sha256 --clobber
+            rm -rf /tmp/CloudPackVDB.zip /tmp/vdb_raw
+          fi
+          if [ ! -s /tmp/vfx_assets/SairaCondensed-Black.ttf ]; then
+            gh release download assets-v1 --pattern 'SairaCondensed-Black.ttf' --dir /tmp/vfx_assets 2>/dev/null || \
+              curl -fL --retry 3 "https://github.com/google/fonts/raw/main/ofl/sairacondensed/SairaCondensed-Black.ttf" -o /tmp/vfx_assets/SairaCondensed-Black.ttf
+            gh release upload assets-v1 /tmp/vfx_assets/SairaCondensed-Black.ttf --clobber
+          fi
+          if [ ! -s /tmp/vfx_assets/studio_small_09_1k.exr ]; then
+            gh release download assets-v1 --pattern 'studio_small_09_1k.exr' --dir /tmp/vfx_assets 2>/dev/null || \
+              python3 -c "import json,urllib.request; m=json.loads(urllib.request.urlopen(urllib.request.Request('https://api.polyhaven.com/files/studio_small_09',headers={'User-Agent':'Mozilla/5.0'})).read()); open('/tmp/vfx_assets/studio_small_09_1k.exr','wb').write(urllib.request.urlopen(urllib.request.Request(m['hdri']['1k']['exr']['url'],headers={'User-Agent':'Mozilla/5.0'})).read())"
+            gh release upload assets-v1 /tmp/vfx_assets/studio_small_09_1k.exr --clobber
+          fi
+
+      - name: Smoke test 25% resolution frame of each shot + matte
+        run: |
+          mkdir -p /tmp/smoke_exr /tmp/smoke_out
+          python3 pipeline/matte.py 4ec806eb-e90b-4500-baae-46ed0eba9b3f.png /tmp/smoke_matte
+          /tmp/blender/blender -b --factory-startup --python-exit-code 1 -t 4 \
+            --python vfx/render.py -- --mode text --frames 12,120,252 --out /tmp/smoke_exr \
+            --vdb-dir /tmp/vfx_assets/vdb --hdri /tmp/vfx_assets/studio_small_09_1k.exr \
+            --font /tmp/vfx_assets/SairaCondensed-Black.ttf --res-pct 25 --samples 8 --static-only
+          /tmp/blender/blender -b --factory-startup --python-exit-code 1 -t 4 \
+            --python vfx/render.py -- --mode smoke --frames 96 --out /tmp/smoke_exr \
+            --vdb-dir /tmp/vfx_assets/vdb --res-pct 50 --samples 8
+          python3 vfx/compose.py --exr-dir /tmp/smoke_exr --out-dir /tmp/smoke_out \
+            --frames 12,96,120,252 --no-watermark --matte-cache /tmp/smoke_matte/sky_matte.png
+          ls -lh /tmp/smoke_out/clean/
+
+      - name: Upload cached sky matte
+        uses: actions/upload-artifact@v7
+        with:
+          name: sky-matte
+          retention-days: 5
+          path: /tmp/smoke_matte/sky_matte.png
+
+  plates:
+    name: Plate (${{ matrix.plate }})
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        plate: [cloud_L, cloud_C, cloud_R, watermark]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install apt dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 \
+            libx11-6 libxkbcommon0 libsm6 libice6 xz-utils
+
+      - name: Restore Blender 4.5.18 LTS
+        uses: actions/cache@v6
+        with:
+          path: /tmp/blender_cache/blender-4.5.18-linux-x64.tar.xz
+          key: blender-4.5.18-linux-x64
+
+      - name: Restore assets-v1
+        uses: actions/cache@v6
+        with:
+          path: /tmp/vfx_assets
+          key: vfx-assets-v1-${{ hashFiles('vfx/vdb.sha256') }}
+
+      - name: Unpack Blender & fetch assets-v1 if cache miss
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/blender /tmp/vfx_assets/vdb
+          tar -xJf "/tmp/blender_cache/${BLENDER_TAR}" -C /tmp/blender --strip-components=1
+          if [ ! -s /tmp/vfx_assets/vdb/cloud_01_variant_0000.vdb ]; then
+            gh release download assets-v1 --pattern '*.vdb' --dir /tmp/vfx_assets/vdb
+          fi
+          if [ ! -s /tmp/vfx_assets/SairaCondensed-Black.ttf ]; then
+            gh release download assets-v1 --pattern 'SairaCondensed-Black.ttf' --dir /tmp/vfx_assets
+          fi
+          if [ ! -s /tmp/vfx_assets/studio_small_09_1k.exr ]; then
+            gh release download assets-v1 --pattern 'studio_small_09_1k.exr' --dir /tmp/vfx_assets
+          fi
+
+      - name: Render ${{ matrix.plate }}
+        run: |
+          mkdir -p /tmp/plates
+          /tmp/blender/blender -b --factory-startup --python-exit-code 1 -t 4 \
+            --python vfx/render.py -- --mode "${{ matrix.plate }}" --out /tmp/plates \
+            --vdb-dir /tmp/vfx_assets/vdb \
+            --hdri /tmp/vfx_assets/studio_small_09_1k.exr \
+            --font /tmp/vfx_assets/SairaCondensed-Black.ttf
+          ls -lh /tmp/plates/
+
+      - name: Upload plate artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: plate-${{ matrix.plate }}
+          compression-level: 0
+          retention-days: 5
+          path: /tmp/plates/
+
+  render:
+    name: Render Shard ${{ matrix.shard }}/15
+    needs: [preflight, plates]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install apt dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 \
+            libx11-6 libxkbcommon0 libsm6 libice6 xz-utils ffmpeg
+
+      - name: Install pinned Python packages
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Restore Blender 4.5.18 LTS
+        uses: actions/cache@v6
+        with:
+          path: /tmp/blender_cache/blender-4.5.18-linux-x64.tar.xz
+          key: blender-4.5.18-linux-x64
+
+      - name: Restore assets-v1
+        uses: actions/cache@v6
+        with:
+          path: /tmp/vfx_assets
+          key: vfx-assets-v1-${{ hashFiles('vfx/vdb.sha256') }}
+
+      - name: Download plates and sky matte
+        uses: actions/download-artifact@v8
+        with:
+          pattern: plate-*
+          merge-multiple: true
+          path: /tmp/plates
+
+      - name: Download sky matte
+        uses: actions/download-artifact@v8
+        with:
+          name: sky-matte
+          path: /tmp/matte
+
+      - name: Unpack Blender & verify assets-v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/blender /tmp/vfx_assets/vdb
+          tar -xJf "/tmp/blender_cache/${BLENDER_TAR}" -C /tmp/blender --strip-components=1
+          if [ ! -s /tmp/vfx_assets/vdb/cloud_01_variant_0000.vdb ]; then
+            gh release download assets-v1 --pattern '*.vdb' --dir /tmp/vfx_assets/vdb
+          fi
+          if [ ! -s /tmp/vfx_assets/studio_small_09_1k.exr ]; then
+            gh release download assets-v1 --pattern 'studio_small_09_1k.exr' --dir /tmp/vfx_assets
+          fi
+
+      - name: Render & compose shard ${{ matrix.shard }} (persistent data, delete EXRs after)
+        run: |
+          mkdir -p /tmp/exr /tmp/out/clean /tmp/out/marked
+          FRAMES=$(python3 -c "import sys; sys.path.insert(0,'vfx/core'); import timeline as T; print(','.join(map(str, T.shard_frames(${{ matrix.shard }}, 16))))")
+          TEXT_FRAMES=$(python3 -c "import sys; sys.path.insert(0,'vfx/core'); import timeline as T; print(','.join(str(n) for n in T.shard_frames(${{ matrix.shard }}, 16) if n < 336))")
+          echo "Shard ${{ matrix.shard }} all=$FRAMES"
+          echo "Shard ${{ matrix.shard }} text/smoke=$TEXT_FRAMES"
+          if [ -n "$TEXT_FRAMES" ]; then
+            /tmp/blender/blender -b --factory-startup --python-exit-code 1 -t 4 \
+              --python vfx/render.py -- --mode text --frames "$TEXT_FRAMES" --out /tmp/exr \
+              --vdb-dir /tmp/vfx_assets/vdb --hdri /tmp/vfx_assets/studio_small_09_1k.exr
+            /tmp/blender/blender -b --factory-startup --python-exit-code 1 -t 4 \
+              --python vfx/render.py -- --mode smoke --frames "$TEXT_FRAMES" --out /tmp/exr \
+              --vdb-dir /tmp/vfx_assets/vdb
+          fi
+          python3 vfx/compose.py --exr-dir /tmp/exr --plates-dir /tmp/plates --out-dir /tmp/out \
+            --frames "$FRAMES" --matte-cache /tmp/matte/sky_matte.png
+          rm -rf /tmp/exr
+          ls /tmp/out/clean | wc -l
+
+      - name: Upload shard-${{ matrix.shard }} PNGs
+        uses: actions/upload-artifact@v7
+        with:
+          name: frames-${{ matrix.shard }}
+          compression-level: 0
+          retention-days: 5
+          if-no-files-found: error
+          path: /tmp/out/
+
+  assemble:
+    name: Assemble, QA Gates & Silent Encode
+    needs: [preflight, plates, render]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install apt dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg
+
+      - name: Install pinned Python packages
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Download all 16 frame shards
+        uses: actions/download-artifact@v8
+        with:
+          pattern: frames-*
+          merge-multiple: true
+          path: /tmp/frames
+
+      - name: Download sky matte
+        uses: actions/download-artifact@v8
+        with:
+          name: sky-matte
+          path: /tmp/matte
+
+      - name: Verify exact 477 clean + 477 marked PNGs (no gaps)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          for sub in ("clean", "marked"):
+              d = Path("/tmp/frames") / sub
+              missing = [f"{n:04d}.png" for n in range(477) if not (d / f"{n:04d}.png").exists()]
+              assert not missing, f"{sub} missing {len(missing)} frames: {missing[:10]}"
+              extra = [p.name for p in d.glob("*.png") if not (0 <= int(p.stem) < 477)]
+              assert not extra, f"{sub} extra frames: {extra[:10]}"
+              print(f"[check] {sub}: EXACT 477 PNGs (0000..0476)")
+          PY
+
+      - name: Run all image QA gates
+        run: |
+          python3 vfx/qa.py --hash --unit --images /tmp/frames/clean /tmp/frames/marked --exr-dir /tmp/matte --matte-cache /tmp/matte/sky_matte.png
+
+      - name: Encode silent_clean.mp4 and silent_marked.mp4
+        run: |
+          mkdir -p /tmp/silent
+          for kind in clean marked; do
+            ffmpeg -y -v error -framerate 24 -i "/tmp/frames/${kind}/%04d.png" -frames:v 477 \
+              -vf "scale=in_range=full:out_color_matrix=bt709:out_range=tv,format=yuv420p" \
+              -c:v libx264 -profile:v high -crf 14 -preset medium \
+              -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv \
+              -movflags +faststart "/tmp/silent/silent_${kind}.mp4"
+            ls -lh "/tmp/silent/silent_${kind}.mp4"
+          done
+
+      - name: Upload silent masters
+        uses: actions/upload-artifact@v7
+        with:
+          name: silent-masters
+          compression-level: 0
+          retention-days: 5
+          if-no-files-found: error
+          path: /tmp/silent/

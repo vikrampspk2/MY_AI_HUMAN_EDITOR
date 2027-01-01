@@ -1,8 +1,6 @@
 name: DEVI 70MM Theatre Render (16-Shard CPU)
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
