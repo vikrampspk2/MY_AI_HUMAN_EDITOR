@@ -30,7 +30,11 @@ def _apply_config_overrides():
         for k, v in cfg["slams"].items():
             if k in SLAMS:
                 SLAMS[k] = int(v)
-    if isinstance(cfg.get("strike_frames"), list) and len(cfg["strike_frames"]) == len(STRIKES):
+    if isinstance(cfg.get("strikes_spec"), list) and cfg["strikes_spec"]:
+        STRIKES.clear()
+        for s in cfg["strikes_spec"]:
+            STRIKES.append((int(s[0]), float(s[1]), float(s[2]), float(s[3]), float(s[4]), float(s[5])))
+    elif isinstance(cfg.get("strike_frames"), list) and len(cfg["strike_frames"]) == len(STRIKES):
         for i, f in enumerate(cfg["strike_frames"]):
             s = STRIKES[i]
             STRIKES[i] = (int(f), s[1], s[2], s[3], s[4], s[5])

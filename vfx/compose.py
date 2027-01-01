@@ -196,26 +196,63 @@ def drift_clouds(sky_img, n):
     return cv2.warpAffine(sky_img, M, (sw, sh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
 
 
+def spatial_masks(w):
+    """Smooth horizontal cosine windows for L/C/R cloud isolation (zero bleed on single-side flashes)."""
+    x = np.linspace(0.0, 1.0, w, dtype=np.float32)
+    mL = np.ones_like(x)
+    selL = (x > 0.28) & (x < 0.50)
+    mL[selL] = 0.5 * (1.0 + np.cos(np.pi * (x[selL] - 0.28) / (0.50 - 0.28)))
+    mL[x >= 0.50] = 0.0
+
+    mC = np.zeros_like(x)
+    selC = (x > 0.22) & (x < 0.78)
+    mC[selC] = 0.5 * (1.0 + np.cos(np.pi * (x[selC] - 0.50) / 0.28))
+
+    mR = np.ones_like(x)
+    selR = (x > 0.50) & (x < 0.72)
+    mR[selR] = 0.5 * (1.0 - np.cos(np.pi * (x[selR] - 0.50) / (0.72 - 0.50)))
+    mR[x <= 0.50] = 0.0
+    return mL[None, :, None], mC[None, :, None], mR[None, :, None]
+
+
+_SPATIAL_MASKS_CACHE = {}
+
+
 def build_theatre_sky(n, basis_L, basis_C, basis_R, cfg):
-    wL, wC, wR = T.flash(n)
-    cg = float(cfg.get("cloud_gain", 0.56))
-    cgamma = float(cfg.get("cloud_gamma", 1.45))
-    bgain = float(cfg.get("act4_bolt_gain", 1.32))
-    sky = cg * (wL * basis_L + wC * basis_C + wR * basis_R)
-    # Subtle constant deep storm ambient only when flash is zero (sky mean < 12)
-    amb = cg * 0.0025 * (basis_L + basis_C + basis_R)
-    sky = np.power(np.clip(sky + amb, 0.0, None), cgamma)
-    if sky.shape[1] != 2304 or sky.shape[0] != 972:
-        sky = cv2.resize(sky, (2304, 972), interpolation=cv2.INTER_CUBIC)
-    sky = drift_clouds(sky, n)
+    cgamma = float(cfg.get("cloud_gamma", 1.55))
+    bgain = float(cfg.get("act4_bolt_gain", 1.35))
+    weights_map = cfg.get("act4_weights_lcr")
+    if isinstance(weights_map, dict) and str(n) in weights_map:
+        wL, wC, wR = [float(x) for x in weights_map[str(n)]]
+    else:
+        cg = float(cfg.get("cloud_gain", 0.56))
+        wL, wC, wR = [cg * float(x) for x in T.flash(n)]
 
-    # Center-crop 2304x972 basis to 1920x810
-    bh, bw = sky.shape[:2]
-    x0 = (bw - W) // 2
-    y0 = (bh - H) // 2
-    sky_crop = sky[y0:y0 + H, x0:x0 + W]
+    # Drift and center-crop 2304x972 basis to 1920x810 BEFORE applying exact spatial zone masks
+    def prep(b):
+        if b.shape[1] != 2304 or b.shape[0] != 972:
+            b = cv2.resize(b, (2304, 972), interpolation=cv2.INTER_CUBIC)
+        bd = drift_clouds(b, n)
+        bh, bw = bd.shape[:2]
+        x0, y0 = (bw - W) // 2, (bh - H) // 2
+        return bd[y0:y0 + H, x0:x0 + W]
 
-    # Add crisp fractal sky lightning strikes AFTER darkening the clouds so bolts pop!
+    if W not in _SPATIAL_MASKS_CACHE:
+        _SPATIAL_MASKS_CACHE[W] = spatial_masks(W)
+    mL, mC, mR = _SPATIAL_MASKS_CACHE[W]
+
+    if wL == 0.0 and wC == 0.0 and wR == 0.0:
+        sky_crop = np.zeros((H, W, 3), dtype=np.float32)
+    else:
+        cL = prep(basis_L) if wL > 0.0 else 0.0
+        cC = prep(basis_C) if wC > 0.0 else 0.0
+        cR = prep(basis_R) if wR > 0.0 else 0.0
+        num = (wL * mL * cL) + (wC * mC * cC) + (wR * mR * cR)
+        act_m = (mL if wL > 0.0 else 0.0) + (mC if wC > 0.0 else 0.0) + (mR if wR > 0.0 else 0.0)
+        cloud_raw = np.where(act_m > 1.0, num / np.maximum(act_m, 1e-4), num)
+        sky_crop = np.power(np.clip(cloud_raw, 0.0, None), cgamma)
+
+    # Add crisp fractal sky lightning strikes AFTER darkening/isolating the clouds so bolts pop!
     bolts = np.zeros((H, W), dtype=np.float32)
     for i, (fx0, fy0, fx1, fy1), br in T.active_strikes(n):
         bolts += Lg.render(Lg.bolt((fx0 * W, fy0 * H), (fx1 * W, fy1 * H), 100 + i, n, branches=7),

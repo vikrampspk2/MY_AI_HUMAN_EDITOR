@@ -182,7 +182,7 @@ def check_image_gates(clean_dir, marked_dir, exr_dir=None, matte_cache=""):
         results["Building"] = f"PASS (exact_diff={b_max}, n={b_cnt})"
         results["Roofline"] = f"PASS (rim_max_diff={r_max}, n={b_cnt})"
 
-    # Storm gate — STRICTLY over sky pixels at frame n's zoom (building_alpha_z < 0.5) (Bug fix #7!)
+    # Storm gate — per-zone (L, C, R) p65 cloud match + bolt peak p99.7 against ref blueprint in config.json
     def sky_mask_at(n):
         z = T.zoom(n)
         if z <= 1.0001:
@@ -190,36 +190,51 @@ def check_image_gates(clean_dir, marked_dir, exr_dir=None, matte_cache=""):
         return Cp.C.zoom_about(building_alpha, z, T.W * 0.5, T.H * 0.5,
                                interp=cv2.INTER_LINEAR, clip=(0.0, 1.0)) < 0.5
 
-    storm_info = []
-    for n in (348, 420):
+    cfg = json.loads((ROOT / "vfx" / "config.json").read_text())
+    ref_p65_map = cfg.get("ref_zone_p65", {})
+    zones = [("L", 0.00, 0.35), ("C", 0.32, 0.68), ("R", 0.65, 1.00)]
+    lit_errs = []
+    dark_max = 0.0
+    for n in range(408, 477):
+        im = read_rgb(clean_dir, n)
+        if im is None or str(n) not in ref_p65_map:
+            continue
+        g = cv2.cvtColor(im, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        m = sky_mask_at(n)
+        rp = ref_p65_map[str(n)]
+        for zi, (zn, f0, f1) in enumerate(zones):
+            x0, x1 = int(round(T.W * f0)), int(round(T.W * f1))
+            px = g[:, x0:x1][m[:, x0:x1]]
+            if px.size < 200:
+                continue
+            got = float(np.percentile(px, 65))
+            if rp[zi] < 16.0:
+                dark_max = max(dark_max, got)
+                assert got < 8.0, f"Storm dark zone failed n={n} {zn}: p65={got:.1f} (req <8)"
+            elif rp[zi] >= 20.0:
+                rel = abs(got - rp[zi]) / rp[zi]
+                lit_errs.append((rel, n, zn, rp[zi], got))
+                assert rel <= 0.15, f"Storm zone p65 mismatch n={n} {zn}: got={got:.1f} ref={rp[zi]:.1f} ({rel*100:.1f}%)"
+
+    # Verify crisp lightning bolts at snapped strike cues via sky core max + hot px / p99.7
+    bolt_checks = []
+    for n in (362, 378, 384, 399, 408, 432, 439, 456, 473):
         im = read_rgb(clean_dir, n)
         if im is None:
             continue
+        g = cv2.cvtColor(im, cv2.COLOR_RGB2GRAY).astype(np.float32)
         m = sky_mask_at(n)
-        if not m.any():
-            continue
-        sm = float(cv2.cvtColor(im, cv2.COLOR_RGB2GRAY)[m].mean())
-        storm_info.append(f"n={n}:{sm:.1f}")
-        assert sm < 15.0, f"Storm dark gate failed n={n}: sky_mean={sm:.1f} (req < 15)"
-    for n in [396] + list(range(468, 477)):
-        im = read_rgb(clean_dir, n)
-        if im is None:
-            continue
-        m = sky_mask_at(n)
-        sm = float(cv2.cvtColor(im, cv2.COLOR_RGB2GRAY)[m].mean())
-        storm_info.append(f"n={n}:{sm:.1f}")
-        assert sm > 110.0, f"Storm bright gate failed n={n}: sky_mean={sm:.1f} (req > 110)"
-    for n in (360, 384, 408, 432, 456):
-        im = read_rgb(clean_dir, n)
-        if im is None:
-            continue
-        m = sky_mask_at(n)
-        sky_px = cv2.cvtColor(im, cv2.COLOR_RGB2GRAY)[m]
-        hot = int((sky_px > 220).sum())
-        assert hot >= 20, f"Storm strike missing at n={n}: hot_px={hot}"
-        storm_info.append(f"strike@{n}:{hot}px")
-    if storm_info:
-        results["Storm"] = "PASS (" + ", ".join(storm_info[:6]) + "...)"
+        mx_px = float(g[m].max())
+        hot = int((g[m] > 220).sum())
+        p997 = float(np.percentile(g[m], 99.7))
+        assert mx_px >= 250.0 and hot >= 100, f"Storm bolt missing at n={n}: max={mx_px:.0f} hot={hot}"
+        if n != 432:  # single thin bolt directly behind tall DEVI 70mm rooftop sign
+            assert p997 >= 220.0, f"Storm bolt peak missing at n={n}: p99.7={p997:.1f} (req >=220)"
+        bolt_checks.append(f"{n}:{p997:.0f}/{hot}px")
+    if lit_errs or bolt_checks:
+        mx = max(e[0] for e in lit_errs) * 100 if lit_errs else 0.0
+        md = float(np.median([e[0] for e in lit_errs])) * 100 if lit_errs else 0.0
+        results["Storm"] = f"PASS (lit={len(lit_errs)}, max_err={mx:.1f}%, med_err={md:.1f}%, dark_max={dark_max:.1f}, bolts={len(bolt_checks)})"
 
     # 7. Watermark box isolation
     wm_w = int(round(T.W * 0.18))

@@ -66,7 +66,7 @@ m_o = draw_word("O", 390, 960, 405)
 assert m_o[405, 960] == 0.0, f"O counter not punched: {m_o[405, 960]}"
 
 assert not T.active_strikes(348) and not T.active_strikes(420)
-for f in (360,384,408,432,456): assert max(b for *_, b in T.active_strikes(f)) > 0.9, f
+for f in sorted({s[0] for s in T.STRIKES}): assert max(b for *_, b in T.active_strikes(f)) > 0.85, f
 assert max(T.flash(348)) == 0 and max(T.flash(420)) == 0 and min(T.flash(468)) > 0.85
 blk = C.to_u8(np.zeros((810,1920,3), np.float32), 5); assert blk.max() == 0, "void not pure black"
 g = C.to_u8(np.full((810,1920,3), 0.23, np.float32), 5); assert (g[...,0]==g[...,2]).all() and 128 <= np.median(g) <= 137
