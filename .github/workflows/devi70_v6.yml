@@ -53,12 +53,22 @@ jobs:
       - name: Download & SHA-256 verify Blender 4.5.18
         run: |
           mkdir -p /tmp/blender_cache /tmp/blender
-          curl -fsSL "${BLENDER_BASE}/blender-${BLENDER_VER}.sha256" -o /tmp/blender_cache/blender.sha256
+          EXPECTED_SHA="1109ac2261edee8d1074283ddefc6f150a7590e1d6c73ac00144ce64cc81ffad"
           if [ ! -s "/tmp/blender_cache/${BLENDER_TAR}" ]; then
-            curl -fL --retry 5 --retry-all-errors --retry-delay 5 \
-              "${BLENDER_BASE}/${BLENDER_TAR}" -o "/tmp/blender_cache/${BLENDER_TAR}"
+            for base in \
+              "https://download.blender.org/release/Blender4.5" \
+              "https://ftp.nluug.nl/pub/graphics/blender/release/Blender4.5" \
+              "https://mirrors.ocf.berkeley.edu/blender/release/Blender4.5"; do
+              echo "Trying ${base}/${BLENDER_TAR}..."
+              if curl -fL -A "Mozilla/5.0" --retry 3 --retry-all-errors --retry-delay 5 \
+                  "${base}/${BLENDER_TAR}" -o "/tmp/blender_cache/${BLENDER_TAR}.part"; then
+                mv "/tmp/blender_cache/${BLENDER_TAR}.part" "/tmp/blender_cache/${BLENDER_TAR}"
+                break
+              fi
+              rm -f "/tmp/blender_cache/${BLENDER_TAR}.part"
+            done
           fi
-          (cd /tmp/blender_cache && grep "${BLENDER_TAR}" blender.sha256 | sha256sum -c -)
+          echo "${EXPECTED_SHA}  /tmp/blender_cache/${BLENDER_TAR}" | sha256sum -c -
           tar -xJf "/tmp/blender_cache/${BLENDER_TAR}" -C /tmp/blender --strip-components=1
           /tmp/blender/blender --version | head -n 2
 
