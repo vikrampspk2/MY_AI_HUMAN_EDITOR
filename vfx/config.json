@@ -17,7 +17,9 @@
     "devi": 2.03,
     "slam70mm": 1.62
   },
-  "cloud_gain": 1.1,
+  "cloud_gain": 0.56,
+  "cloud_gamma": 1.45,
+  "act4_bolt_gain": 1.32,
   "drop_s": 14.47,
   "auto_drop_s": 10.71,
   "audio_target_s": 14.0,

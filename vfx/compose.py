@@ -198,11 +198,13 @@ def drift_clouds(sky_img, n):
 
 def build_theatre_sky(n, basis_L, basis_C, basis_R, cfg):
     wL, wC, wR = T.flash(n)
-    cg = float(cfg.get("cloud_gain", 1.0))
+    cg = float(cfg.get("cloud_gain", 0.56))
+    cgamma = float(cfg.get("cloud_gamma", 1.45))
+    bgain = float(cfg.get("act4_bolt_gain", 1.32))
     sky = cg * (wL * basis_L + wC * basis_C + wR * basis_R)
-    # Subtle constant deep storm ambient only when flash is zero (sky mean ~7-10 < 15!)
+    # Subtle constant deep storm ambient only when flash is zero (sky mean < 12)
     amb = cg * 0.0025 * (basis_L + basis_C + basis_R)
-    sky = np.maximum(0.0, sky + amb)
+    sky = np.power(np.clip(sky + amb, 0.0, None), cgamma)
     if sky.shape[1] != 2304 or sky.shape[0] != 972:
         sky = cv2.resize(sky, (2304, 972), interpolation=cv2.INTER_CUBIC)
     sky = drift_clouds(sky, n)
@@ -213,11 +215,11 @@ def build_theatre_sky(n, basis_L, basis_C, basis_R, cfg):
     y0 = (bh - H) // 2
     sky_crop = sky[y0:y0 + H, x0:x0 + W]
 
-    # Add fractal sky lightning strikes active on frame n
+    # Add crisp fractal sky lightning strikes AFTER darkening the clouds so bolts pop!
     bolts = np.zeros((H, W), dtype=np.float32)
     for i, (fx0, fy0, fx1, fy1), br in T.active_strikes(n):
         bolts += Lg.render(Lg.bolt((fx0 * W, fy0 * H), (fx1 * W, fy1 * H), 100 + i, n, branches=7),
-                           W, H, gain=br * 1.15)
+                           W, H, gain=br * bgain)
     sky_total = C.shoulder(np.maximum(0.0, sky_crop + bolts[..., None]))
     return sky_total
 
