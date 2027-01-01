@@ -26,7 +26,7 @@ import numpy as np
 import common as C
 
 ROOT = Path(__file__).resolve().parents[1]
-PHOTO = ROOT / "4ec806eb-e90b-4500-baae-46ed0eba9b3f.png"
+PHOTO = ROOT / "assets/devi_70mm_real.webp"
 W, H = C.W, C.H
 ZMAX = 2.15
 FADE_OUT_SEC = 0.6

@@ -56,7 +56,7 @@
     "cloud": 24,
     "watermark": 32
   },
-  "photo_sha256": "99377888dc420da04324b2ec662dc8a63e2902b34437bde4144bcc3499f5ea1a",
+  "photo_sha256": "6ebba3e52181214352dc54a2ecee8246a21f30d2d561355ed2e79803ca065952",
   "ref_metrics": {
     "0": {
       "mean_luma": 0.78,
@@ -3327,5 +3327,7 @@
       0.45,
       1.0
     ]
-  ]
+  ],
+  "photo_path": "assets/devi_70mm_real.webp",
+  "watermark_enabled": false
 }

@@ -10,7 +10,7 @@ env:
   BLENDER_VER: "4.5.18"
   BLENDER_TAR: "blender-4.5.18-linux-x64.tar.xz"
   BLENDER_BASE: "https://download.blender.org/release/Blender4.5"
-  PHOTO_SHA256: "99377888dc420da04324b2ec662dc8a63e2902b34437bde4144bcc3499f5ea1a"
+  PHOTO_SHA256: "6ebba3e52181214352dc54a2ecee8246a21f30d2d561355ed2e79803ca065952"
 
 jobs:
   preflight:
@@ -23,7 +23,7 @@ jobs:
 
       - name: Verify theatre photo SHA-256
         run: |
-          echo "${PHOTO_SHA256}  4ec806eb-e90b-4500-baae-46ed0eba9b3f.png" | sha256sum -c -
+          echo "${PHOTO_SHA256}  assets/devi_70mm_real.webp" | sha256sum -c -
 
       - name: Setup Python 3.11
         uses: actions/setup-python@v6
@@ -127,7 +127,7 @@ jobs:
       - name: Smoke test 25% resolution frame of each shot + matte
         run: |
           mkdir -p /tmp/smoke_exr /tmp/smoke_out
-          python3 pipeline/matte.py 4ec806eb-e90b-4500-baae-46ed0eba9b3f.png /tmp/smoke_matte
+          python3 pipeline/matte.py assets/devi_70mm_real.webp /tmp/smoke_matte
           /tmp/blender/blender -b --factory-startup --python-exit-code 1 -t 4 \
             --python vfx/render.py -- --mode text --frames 12,120,252 --out /tmp/smoke_exr \
             --vdb-dir /tmp/vfx_assets/vdb --hdri /tmp/vfx_assets/studio_small_09_1k.exr \

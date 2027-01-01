@@ -16,8 +16,8 @@ sys.path.insert(0, str(ROOT / "vfx"))
 import compose as Cp
 import timeline as T
 
-PHOTO_PATH = ROOT / "4ec806eb-e90b-4500-baae-46ed0eba9b3f.png"
-EXPECTED_SHA = "99377888dc420da04324b2ec662dc8a63e2902b34437bde4144bcc3499f5ea1a"
+PHOTO_PATH = ROOT / "assets/devi_70mm_real.webp"
+EXPECTED_SHA = "6ebba3e52181214352dc54a2ecee8246a21f30d2d561355ed2e79803ca065952"
 
 
 def sha256_file(p):

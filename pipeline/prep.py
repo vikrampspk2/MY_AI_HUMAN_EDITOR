@@ -16,7 +16,7 @@ from common import DUR, FPS, H, N, W
 import matte
 
 ROOT = Path(__file__).resolve().parents[1]
-PHOTO = ROOT / "4ec806eb-e90b-4500-baae-46ed0eba9b3f.png"
+PHOTO = ROOT / "assets/devi_70mm_real.webp"
 YT_URL = "https://youtu.be/sZFu2HMfeZM?si=8G5ld0OLEpOh2SZ-"
 DRIVE_ID = "165v1OCHQPjc6vLLmkfgbyF-xPbAAoPyJ"
 

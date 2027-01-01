@@ -26,7 +26,7 @@ import lightning as Lg
 import matte
 import timeline as T
 
-PHOTO_PATH = ROOT / "4ec806eb-e90b-4500-baae-46ed0eba9b3f.png"
+PHOTO_PATH = ROOT / "assets/devi_70mm_real.webp"
 W, H = T.W, T.H
 
 
