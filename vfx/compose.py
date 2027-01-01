@@ -185,11 +185,11 @@ def compose_act123(n, exr_dir, cfg, no_bolt=False):
 
 
 def drift_clouds(sky_img, n):
-    """Slow cloud drift over act 4 (smooth warp <= 6 px, scale +3% over act)."""
+    """Smooth rolling cloud drift over act 4 (~18 px pan, +6% scale over n=336..476)."""
     p = min(max((n - 336) / 140.0, 0.0), 1.0)
-    sc = 1.0 + 0.03 * p
-    dx = 5.5 * p
-    dy = 2.0 * np.sin(p * np.pi)
+    sc = 1.0 + 0.06 * p
+    dx = 18.0 * p
+    dy = 5.0 * np.sin(p * np.pi)
     sh, sw = sky_img.shape[:2]
     cx, cy = sw * 0.5, sh * 0.5
     M = np.float32([[sc, 0, cx * (1 - sc) + dx], [0, sc, cy * (1 - sc) + dy]])
@@ -216,6 +216,19 @@ def spatial_masks(w):
 
 
 _SPATIAL_MASKS_CACHE = {}
+
+
+def _cloud_lull_attenuation(n):
+    """Keep night sky cleaner between strikes (00:17.25-00:18.0 & 00:18.5-00:18.75) with smooth ramps."""
+    # Quiet window 1: n=414..431 (17.25s..17.96s), smooth 3-frame fade edges
+    def ramp(x, a, b, fade=3.0):
+        if x <= a - fade or x >= b + fade:
+            return 1.0
+        if a <= x <= b:
+            return 0.16
+        t = (x - (a - fade)) / fade if x < a else ((b + fade) - x) / fade
+        return 1.0 - 0.84 * (0.5 - 0.5 * np.cos(np.pi * t))
+    return float(min(ramp(n, 415.0, 429.0, 3.0), ramp(n, 444.0, 450.0, 2.5)))
 
 
 def build_theatre_sky(n, basis_L, basis_C, basis_R, cfg):
@@ -250,9 +263,14 @@ def build_theatre_sky(n, basis_L, basis_C, basis_R, cfg):
         num = (wL * mL * cL) + (wC * mC * cC) + (wR * mR * cR)
         act_m = (mL if wL > 0.0 else 0.0) + (mC if wC > 0.0 else 0.0) + (mR if wR > 0.0 else 0.0)
         cloud_raw = np.where(act_m > 1.0, num / np.maximum(act_m, 1e-4), num)
-        sky_crop = np.power(np.clip(cloud_raw, 0.0, None), cgamma)
+        clouds = np.power(np.clip(cloud_raw, 0.0, None), cgamma)
+        # Cut cloud peak brightness by ~35% & apply soft filmic shoulder BEFORE bolts so peaks glow storm silver-grey
+        lull = _cloud_lull_attenuation(n)
+        clouds = clouds * (0.65 * lull)
+        # Soft ceiling around ~0.52 linear (sRGB ~190) — moody storm silver-grey, zero harsh white blobs!
+        sky_crop = 0.52 * C.shoulder(clouds / 0.52, knee=0.35)
 
-    # Add crisp fractal sky lightning strikes AFTER darkening/isolating the clouds so bolts pop!
+    # Add crisp fractal sky lightning strikes AFTER softening clouds so bolts stay bright (max 250-255)!
     bolts = np.zeros((H, W), dtype=np.float32)
     for i, (fx0, fy0, fx1, fy1), br in T.active_strikes(n):
         bolts += Lg.render(Lg.bolt((fx0 * W, fy0 * H), (fx1 * W, fy1 * H), 100 + i, n, branches=7),
@@ -321,15 +339,17 @@ def apply_watermark(frame_rgb_u8, wm_exr_dir, n):
 
     out = frame_rgb_u8.astype(np.float32)
     # Soft drop shadow inside ROI only (keeps rest of frame bit-identical!)
-    pad = 24
+    sh_sigma = 7.0 if n >= 336 else 4.0
+    sh_op = 0.78 if n >= 336 else 0.55
+    pad = 32 if n >= 336 else 24
     rx0, ry0 = max(0, x - pad), max(0, y - pad)
     rx1, ry1 = min(W, x + wm_w + pad), min(H, y + wm_h + pad)
     sh_buf = np.zeros((ry1 - ry0, rx1 - rx0), dtype=np.float32)
     sh_buf[y - ry0:y - ry0 + wm_h, x - rx0:x - rx0 + wm_w] = wm_a
-    sh_blur = cv2.GaussianBlur(sh_buf, (0, 0), 4.0)
+    sh_blur = cv2.GaussianBlur(sh_buf, (0, 0), sh_sigma)
     M = np.float32([[1, 0, 5], [0, 1, 6]])
     sh_off = cv2.warpAffine(sh_blur, M, (rx1 - rx0, ry1 - ry0), borderValue=0.0)
-    out[ry0:ry1, rx0:rx1] *= (1.0 - 0.55 * sh_off[..., None])
+    out[ry0:ry1, rx0:rx1] *= (1.0 - sh_op * sh_off[..., None])
 
     roi = out[y:y + wm_h, x:x + wm_w]
     out[y:y + wm_h, x:x + wm_w] = roi * (1.0 - wm_a[..., None]) + wm_srgb * wm_a[..., None]
