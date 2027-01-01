@@ -28,7 +28,7 @@ import common as C
 ROOT = Path(__file__).resolve().parents[1]
 PHOTO = ROOT / "4ec806eb-e90b-4500-baae-46ed0eba9b3f.png"
 W, H = C.W, C.H
-ZMAX = 1.85
+ZMAX = 2.15
 FADE_OUT_SEC = 0.6
 CTX = {}
 
@@ -74,31 +74,29 @@ def _zoom_frame(img, z):
 
 
 def _directional_shutter_blur(img, radius_px):
-    """Crisp Gaussian-weighted horizontal shutter motion trail (AE Force Motion Blur feel)."""
+    """Smooth single-pass horizontal velocity smear along camera travel axis (zero double-vision)."""
     k = int(radius_px) | 1
     if k < 3:
         return img
-    # Build 1D horizontal kernel peaking at center with crisp silky motion falloff
-    return cv2.GaussianBlur(img, (k, 1), sigmaX=k * 0.28, sigmaY=0.1, borderType=cv2.BORDER_REPLICATE)
+    return cv2.GaussianBlur(img, (k, 1), sigmaX=k * 0.25, sigmaY=0.1, borderType=cv2.BORDER_REPLICATE)
 
 
 def _whip_blur_radius(f):
-    """Stacked directional shutter trail radius on fast whip windows only."""
-    if 1 <= f <= 10:
-        return 3 + 38 * ((11 - f) / 10.0) ** 1.5
-    if 86 <= f <= 106:
-        bell = 1.0 - abs(f - 96) / 11.0
-        return 3 + 52 * max(0.0, bell) ** 1.2
-    if 183 <= f <= 206:
-        bell = 1.0 - abs(f - 194) / 12.0
-        return 3 + 34 * max(0.0, bell) ** 1.4
-    if 328 <= f <= 335:
-        return 3 + 58 * ((f - 327) / 8.0) ** 1.4
+    """Velocity smear ONLY on ultra-fast whip peaks."""
+    if 1 <= f <= 12:
+        return 3 + 28 * ((13 - f) / 12.0) ** 1.6
+    if 84 <= f <= 96:
+        return 3 + 32 * ((f - 83) / 13.0) ** 1.4
+    if 180 <= f <= 204:
+        bell = 1.0 - abs(f - 192) / 12.0
+        return 3 + 24 * max(0.0, bell) ** 1.5
+    if 326 <= f <= 335:
+        return 3 + 48 * ((f - 325) / 10.0) ** 1.5
     return 0
 
 
 def _theatre_frame(f):
-    """Composite crisp warm theatre photo over genuine Blender dark charcoal 3D storm sky."""
+    """Composite crisp warm theatre photo over genuine Blender 3D storm sky (2.15x -> 1.0x)."""
     sky_path = CTX["build"] / "frames" / f"sky_{f:04d}.png"
     sky_img = cv2.imread(str(sky_path), cv2.IMREAD_COLOR)
     if sky_img is None:
@@ -109,7 +107,7 @@ def _theatre_frame(f):
 
     a = CTX["alpha"]
     t = min(max((f - C.ACT4) / (408 - C.ACT4), 0.0), 1.0)
-    z = 1.0 + (ZMAX - 1.0) * ((1.0 - t) ** 3)  # cubic ease-out 1.85x -> 1.0x by F408
+    z = 1.0 + (ZMAX - 1.0) * ((1.0 - t) ** 3)  # cubic ease-out 2.15x -> 1.0x by F408
 
     photo_z = _zoom_frame(CTX["photo"], z)
     alpha_z = _zoom_frame(a[..., 0], z)[..., None]

@@ -52,7 +52,8 @@ jobs:
           path: |
             build/audio.wav
             build/beats.json
-            build/Anton-Regular.ttf
+            build/hero_font.ttf
+            build/studio_1k.exr
             build/sky_matte.png
             build/qa_sky_mask.jpg
             build/reference.mp4
