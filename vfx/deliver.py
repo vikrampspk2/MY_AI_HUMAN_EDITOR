@@ -71,31 +71,8 @@ def mux_audio(silent_mp4, audio_src, out_mp4, drop_s, target_s=14.0, dur=19.875,
 
 
 def upload_gofile(path):
-    """Upload MP4 to GoFile using server-selection API (same reliable logic as publish.py)."""
-    try:
-        srv_raw = subprocess.run(
-            ["curl", "-sS", "--fail", "--max-time", "20", "https://api.gofile.io/servers"],
-            check=True, capture_output=True, text=True,
-        ).stdout
-        servers = json.loads(srv_raw).get("data", {}).get("servers", [])
-        server = servers[0]["name"] if servers else "store1"
-        upload_url = f"https://{server}.gofile.io/contents/uploadfile"
-    except Exception:
-        upload_url = "https://upload.gofile.io/uploadfile"
-
-    for attempt in range(1, 3):
-        try:
-            raw = subprocess.run(
-                ["curl", "-sS", "--fail", "--max-time", "300", "-F", f"file=@{path}", upload_url],
-                check=True, capture_output=True, text=True,
-            ).stdout
-            res = json.loads(raw)
-            if res.get("status") == "ok" and res.get("data", {}).get("downloadPage"):
-                return res["data"]["downloadPage"]
-        except Exception as e:
-            print(f"[deliver] GoFile attempt {attempt}/2 failed for {path.name}: {e}", flush=True)
-            time.sleep(5)
-    return None
+    """Disabled: public GoFile/mirror uploads are forbidden by privacy lock."""
+    raise RuntimeError("Public GoFile uploads are permanently disabled — use private Google Drive only.")
 
 
 def main():
@@ -136,11 +113,7 @@ def main():
     print("[deliver] Running delivery QA gates...", flush=True)
     print(qa.check_delivery_mp4(clean_mp4), flush=True)
     print(qa.check_delivery_mp4(marked_mp4), flush=True)
-
-    # GoFile mirrors (non-fatal)
-    for p in (clean_mp4, marked_mp4):
-        url = upload_gofile(p)
-        print(f"[deliver] GoFile {p.name}: {url or 'FAILED'}", flush=True)
+    print("[deliver] Public uploads disabled (privacy lock) — upload exclusively to private Google Drive.", flush=True)
 
 
 if __name__ == "__main__":

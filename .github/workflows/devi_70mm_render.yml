@@ -162,7 +162,5 @@ jobs:
           retention-days: 7
           path: out/
 
-      - name: Publish to GitHub Release, GoFile/Litterbox & Step Summary
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Verify private-only delivery lock (public release & GoFile disabled)
         run: python3 pipeline/publish.py out
